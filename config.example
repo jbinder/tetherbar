@@ -1,0 +1,51 @@
+# hotspot-switcher configuration
+# Copy to ~/.config/hotspot-switcher/config — every key is optional.
+
+# Which channel the tray icon's left click toggles: usb | wifi
+primary = usb
+
+# ---------------------------------------------------------------- USB tethering
+# Function list set when switching USB tethering on and off.
+#
+# Keep `adb` in BOTH lists. `svc usb setFunctions rndis` (without adb) tears
+# down the adb function: the phone re-enumerates, this program loses the device,
+# and tethering is left stuck on with no way to switch it back off.
+#
+# Newer phones may want `ncm,adb` instead of `rndis,adb`.
+#usb_functions = rndis,adb
+#usb_functions_off = adb
+
+# ---------------------------------------------------------------- Wi-Fi hotspot
+# Only used by the wifi channel. Leave unset to reuse the phone's saved hotspot
+# configuration. This file is plain text — chmod 600 it if you set a passphrase.
+#ssid = MyPhone
+#passphrase = supersecret
+
+# ---------------------------------------------------------------- overrides
+# Full control over what runs on the phone. These execute under `adb shell`.
+#wifi_cmd_on  = su -c 'cmd -w wifi start-softap'
+#wifi_cmd_off = su -c 'cmd -w wifi stop-softap'
+#usb_cmd_on   = svc usb setFunctions rndis,adb
+#usb_cmd_off  = svc usb setFunctions adb
+#
+# cmd_status must print two lines: "WIFI=ON|OFF" and "USB=ON|OFF".
+# Careful: do NOT build this out of `dumpsys wifi`. Its output embeds adbd's log
+# buffer, which contains this command's own text, so any pattern you grep for
+# matches itself and the state reads ON forever.
+#cmd_status = ...
+
+# ---------------------------------------------------------------- behaviour
+#adb = /usr/bin/adb
+#poll_ms = 4000          # status poll while a phone is attached
+#fast_poll_ms = 900      # poll rate right after a toggle, until it settles
+#timeout_ms = 8000       # give up on an adb command after this long
+#notify = on             # desktop notification on state change
+
+# ---------------------------------------------------------------- colours
+# Preview any change with:  hotspot-switcher --render /tmp/sheet.png 22
+#color_on     = #6ec46e   # Wi-Fi hotspot active (arcs)
+#color_usb    = #5aa9e0   # USB tethering active (plug badge)
+#color_off    = #a6acb4   # phone present, nothing tethering
+#color_absent = #8b9199   # no phone (icon also gets a slash)
+#color_busy   = #e0a33a   # switching
+#color_error  = #e05a5a   # last command failed

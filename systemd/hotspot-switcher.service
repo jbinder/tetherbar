@@ -1,0 +1,25 @@
+[Unit]
+Description=Hotspot switcher tray icon
+# i3 does not reach graphical-session.target by itself; this machine's i3 config
+# imports DISPLAY/XAUTHORITY into the user manager and starts i3-session.target,
+# which pulls graphical-session.target up. Binding here inherits that.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/hotspot-switcher
+Restart=on-failure
+RestartSec=3
+Nice=5
+# Tiny by design; this ceiling exists to catch regressions, not to constrain.
+MemoryMax=64M
+NoNewPrivileges=yes
+RestrictRealtime=yes
+# Deliberately no ProtectHome/PrivateTmp: this process may spawn `adb
+# start-server`, and that daemon outlives us and needs ~/.android/adbkey plus a
+# shared /tmp. Sandboxing here would leak a restricted namespace into the adb
+# server that every other adb client on the machine then talks to.
+
+[Install]
+WantedBy=graphical-session.target
