@@ -28,7 +28,17 @@ install: $(BIN)
 		$(DESTDIR)$(UNITDIR)/hotspot-switcher.service
 	@echo
 	@echo "Installed $(BINDIR)/$(BIN)"
-	@echo "Next:  make enable      # autostart with the i3 session"
+	@echo "Next:  make companion   # build + install the on-phone app (phone attached)"
+	@echo "       make enable      # autostart with the i3 session"
+
+# The on-phone half. Needs the Android SDK build-tools + a platform jar
+# (ANDROID_HOME) and the phone attached with USB debugging on.
+companion: companion/tetherctl.apk
+	./companion/install.sh
+
+companion/tetherctl.apk: companion/AndroidManifest.xml \
+		$(wildcard companion/src/dev/devj/tetherctl/*.java)
+	./companion/build.sh
 
 # Autostart: bind to graphical-session.target, which this machine's i3 config
 # already pulls up via i3-session.target.
@@ -45,6 +55,6 @@ uninstall: disable
 	systemctl --user daemon-reload
 
 clean:
-	rm -f $(BIN)
+	rm -rf $(BIN) companion/build companion/tetherctl.apk
 
-.PHONY: all release install enable disable uninstall clean
+.PHONY: all release install companion enable disable uninstall clean

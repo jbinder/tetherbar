@@ -2,37 +2,36 @@
 
 A tray icon for Arch Linux / i3wm that switches an Android phone's tethering on
 and off over USB `adb`, and shows at a glance whether the phone is attached and
-what is currently tethering.
+what is currently tethering — the Wi-Fi hotspot, USB tethering, or both.
 
-Written in C against libX11 and cairo only. ~5 MB resident, one thread, and no
-polling at all while the phone is unplugged.
+It comes in two parts:
+
+- **`hotspot-switcher`** — the tray daemon on the laptop. C against libX11 and
+  cairo only, ~6 MB resident, one thread, no polling while the phone is
+  unplugged.
+- **Tether Control** (`companion/`) — a 13 KB headless Android app. It exists
+  because an unprivileged adb shell cannot start tethering on stock Android; an
+  app holding `WRITE_SETTINGS` can, and adb can grant that permission. No UI,
+  no network access of its own — it only relays requests to the system's
+  TetheringManager.
 
 ![icon states](doc/states.png)
 
 *No phone · idle · Wi-Fi hotspot on · USB tethering on · both on · switching · error*
 
-## Why it looks like this
-
-**Two channels, not one.** The Wi-Fi hotspot (softap) and USB tethering are
-controlled separately and shown separately, because on most stock phones only
-one of them is actually reachable from an unprivileged `adb shell`. The arcs
-show the Wi-Fi hotspot; the plug badge shows USB tethering. States differ in
-shape as well as colour, so they survive a 16px bar and colour-blind viewers.
-
-**XEmbed, not StatusNotifierItem.** i3bar's tray implements the XEmbed system
-tray protocol. Docking into it directly means the icon does not depend on
-`snixembed` (or any other SNI bridge) being alive.
-
-**Push, not poll, for phone presence.** The program holds one socket to the adb
-server's `host:track-devices` stream, so plug and unplug arrive as events. While
-no phone is attached it does no work at all; tethering state is polled only
-while a device is present, and briefly faster right after you toggle something.
-
 ## Install
 
     make
-    make install        # ~/.local/bin + a systemd --user unit
+    make install        # daemon → ~/.local/bin, systemd --user unit
+    make companion      # build the app and install it on the attached phone
     make enable         # autostart with the i3 session
+
+`make companion` needs the Android SDK build-tools and a platform jar
+(`ANDROID_HOME`, default `/opt/android-sdk`), a JDK, and the phone attached with
+USB debugging authorised. It builds without Gradle, installs the app into the
+phone's *current* Android user, grants `WRITE_SETTINGS`, relaxes the hidden-API
+check so the app can reach TetheringManager, and runs a dry request so any
+refusal shows up in your terminal rather than as a red tray icon.
 
 `make enable` binds the unit to `graphical-session.target`. On i3 that target is
 only reached if your i3 config hands the session environment to systemd — this
@@ -60,69 +59,79 @@ From the shell, or an i3 keybinding:
     hotspot-switcher --toggle            # flips the primary channel
     hotspot-switcher --toggle wifi
     hotspot-switcher --on usb
-    hotspot-switcher --probe             # test what this phone actually allows
+    hotspot-switcher --probe             # try both channels, report what works
     hotspot-switcher --render sheet.png  # preview icon colours
 
 For example:
 
     bindsym $mod+Shift+t exec --no-startup-id hotspot-switcher --toggle
 
-## Requirements
+Note that on phones without STA+AP concurrency (most mid-range ones), starting
+the hotspot disconnects the phone from its own Wi-Fi network — that is Android,
+not this tool. The phone reconnects when the hotspot stops.
 
-- `adb`, with USB debugging enabled and this machine authorised on the phone
-- a tray in your bar (`tray_output` is on by default in i3bar)
+## How it works
 
-## What actually works on a non-rooted phone
+**Switching** — the daemon runs
+`am broadcast --user current -n dev.devj.tetherctl/.TetherReceiver …` over adb.
+The receiver calls `TetheringManager.startTethering()` / `stopTethering()` and
+reports the service's answer back through the broadcast result, which `am`
+prints; so the daemon learns immediately whether the phone accepted, refused
+(and why), or has no companion installed. If the phone accepts but the
+interface does not come up within 12 s, the daemon re-requests once — a Wi-Fi
+start can lose a race against the Wi-Fi client being torn down.
 
-Run `hotspot-switcher --probe` with the phone plugged in; it switches each
-channel on, watches whether anything happened, and switches it back off.
+**State** — read from `dumpsys tethering`'s *Tether state* list, which is what
+the service itself believes, e.g. `wlan0 - TetheredState`. Polled every 4 s
+while a phone is attached, faster for a few seconds after a toggle.
 
-**USB tethering usually works.** `svc usb setFunctions` is accepted from the adb
-shell on most devices.
+**Presence** — one socket to the adb server's `host:track-devices` stream, so
+plug/unplug arrive as events. Only USB devices are considered.
 
-**The Wi-Fi hotspot usually does not.** `cmd wifi start-softap` is a privileged
-shell command on AOSP, so it fails with:
+**Tray** — native XEmbed. i3bar speaks XEmbed, not StatusNotifierItem, so
+docking directly means no dependency on `snixembed` being alive. The icon
+re-docks by itself if i3bar restarts.
 
-    SecurityException: Uid 2000 does not have access to start-softap wifi command
+## Why the companion app
 
-Ways around that, in order of preference:
+Three things were tried before it, all on a stock, non-rooted phone whose
+current Android user was a secondary profile:
 
-1. Root — set `wifi_cmd_on = su -c 'cmd -w wifi start-softap'` in the config.
-2. A companion automation app (Tasker, MacroDroid) listening for a broadcast,
-   with `wifi_cmd_on = am broadcast -a your.action.NAME --es state on`.
-3. Just use USB tethering, which is the default `primary` channel.
+| Approach | Result |
+| --- | --- |
+| `cmd wifi start-softap` | `SecurityException: Uid 2000 does not have access` — a privileged shell command on AOSP |
+| `svc usb setFunctions rndis` | Flips the USB gadget mode but never tells the Tethering service. The service reverts it within ~4 s, and the re-enumeration can knock the phone off the USB bus entirely until replugged. `rndis,adb` is not a valid function list and is silently ignored |
+| App with `WRITE_SETTINGS` → `TetheringManager` | Works for both channels, including from a secondary user. Requests stick because they are real |
 
-**Secondary Android users are restricted.** If the phone's current user is not
-the primary/owner, tethering controls are locked down further. Check with
-`adb shell am get-current-user` and `adb shell pm list users`.
+The permission model: `TetheringService` accepts `startTethering` from callers
+holding `TETHER_PRIVILEGED` (system) *or* `WRITE_SETTINGS` (any app, granted by
+the user — or by `appops` from adb). Contrary to first appearances, the
+secondary-user restriction is a Settings *UI* matter; the service itself has no
+admin-user check.
+
+## If the hotspot refuses
+
+Run `hotspot-switcher --probe`. The companion returns the service's own error,
+spelled out — e.g. *carrier entitlement/provisioning failed* if your carrier
+blocks tethering, or *WRITE_SETTINGS not granted* if the appops grant was lost
+(re-run `make companion`). A red icon shows the same text in its tooltip for
+12 s, then falls back to the phone's real state.
 
 ## Two traps worth knowing
 
-Both of these were found the hard way while building this, and both are guarded
-against in the code and the config comments.
-
-**`svc usb setFunctions rndis` kills adb.** Without `adb` in the function list
-the phone drops the adb function and re-enumerates on the USB bus. The tray then
-shows no phone, tethering is stuck on, and nothing can switch it back off — you
-have to unplug and replug. This is why the defaults are `rndis,adb` for on and
-`adb` for off. If your phone vanishes from `adb devices` after a toggle, this is
-what happened.
+**`svc usb setFunctions rndis` can kill adb.** Without the Tethering service
+behind it the phone re-enumerates, and sometimes drops off USB. Don't put it in
+`usb_cmd_on` unless you're rooted and know your phone tolerates it.
 
 **`dumpsys wifi` cannot be used to read tethering state.** Its output includes
 adbd's log buffer, which echoes the command line you just sent — including
 whatever pattern you were about to grep for. The check matches its own text and
-reports "on" permanently. State is read from `ip -o -4 addr` instead: a tether
-interface only carries an IPv4 address while it is genuinely up.
+reports "on" permanently. The default status command uses `dumpsys tethering`,
+and writes its pattern as `Tethered[S]tate` so it can never match itself.
 
 ## Configuration
 
 `~/.config/hotspot-switcher/config`, in `key = value` lines. See
-[`config.example`](config.example) — it documents every key, including custom
-on/off/status commands if your phone needs something unusual.
-
-## Notes
-
-`svc usb setFunctions` sets the USB function directly rather than going through
-Android's TetheringManager, so the phone may revert it on its own after a while
-(USB re-negotiation, or the system resetting functions). The tray polls, so the
-icon will follow the phone rather than showing a stale "on".
+[`config.example`](config.example) — every key is documented there, including
+raw `wifi_cmd_*` / `usb_cmd_*` overrides for rooted phones that want to bypass
+the companion.

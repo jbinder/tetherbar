@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Tether Control: a headless companion for hotspot-switcher.
+
+  It exists because an unprivileged adb shell cannot start tethering on stock
+  Android, but an app holding WRITE_SETTINGS can (that permission is what the
+  Tethering service accepts from non-system callers). adb can grant
+  WRITE_SETTINGS via appops, so the laptop drives this receiver with
+  `am broadcast` and everything goes through TetheringManager properly.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.devj.tetherctl"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <application
+        android:label="Tether Control"
+        android:hasCode="true"
+        android:allowBackup="false">
+        <receiver
+            android:name=".TetherReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.devj.tetherctl.SET" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

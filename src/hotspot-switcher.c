@@ -11,14 +11,18 @@
  *    so docking directly avoids depending on snixembed being up.
  *  - Phone presence comes from the adb server's host:track-devices stream, so
  *    plug/unplug is push-driven: no polling and no wakeups while unplugged.
- *  - Tethering state is read from `ip -o -4 addr` on the phone: a tether
- *    interface only carries an IPv4 address while it is actually up. Do NOT be
- *    tempted back to `dumpsys wifi` — its output embeds adbd's log buffer,
- *    which echoes this very command line, so any pattern grepped for there
- *    matches the command's own text and reports a permanent false positive.
- *  - USB functions are always set *with* adb kept in the list. Plain
- *    `setFunctions rndis` (or `none`) tears down the adb function, the phone
- *    re-enumerates, and control is lost with tethering stuck on.
+ *  - Switching goes through a tiny companion app on the phone (companion/),
+ *    driven with `am broadcast`. An unprivileged adb shell cannot start
+ *    tethering itself: `cmd wifi start-softap` is privileged, and `svc usb
+ *    setFunctions rndis` only flips the gadget mode without telling the
+ *    Tethering service, which then reverts it within seconds and can knock the
+ *    phone off the USB bus. The app holds WRITE_SETTINGS (grantable from adb)
+ *    and calls TetheringManager, so requests are real and stick.
+ *  - Tethering state is read from `dumpsys tethering`'s "Tether state" list,
+ *    which is what the service itself believes. The grep pattern is written as
+ *    `Tethered[S]tate` so it cannot match its own command text if that ever
+ *    shows up in a dump. (Do NOT use `dumpsys wifi` for this: it embeds adbd's
+ *    log buffer, which echoes the command line being run.)
  */
 #define _GNU_SOURCE
 #include <X11/Xatom.h>
@@ -46,7 +50,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 
 enum { CH_WIFI = 0, CH_USB, CH_N };
 static const char *ch_name[CH_N] = { "wifi", "usb" };
@@ -163,8 +167,7 @@ struct cfg {
 	int primary;                  /* channel toggled by left click */
 	char ssid[128];
 	char pass[128];
-	char usb_on_fn[64];           /* USB function list for "on" */
-	char usb_off_fn[64];          /* ...and for "off" */
+	char companion[96];           /* package of the on-phone companion app */
 	char cmd_on[CH_N][512];
 	char cmd_off[CH_N][512];
 	char cmd_status[768];
@@ -176,8 +179,7 @@ struct cfg {
 static struct cfg cfg = {
 	.adb = "adb",
 	.primary = CH_USB,
-	.usb_on_fn = "rndis,adb",
-	.usb_off_fn = "adb",
+	.companion = "dev.devj.tetherctl",
 	.poll_ms = 4000,
 	.fast_poll_ms = 900,
 	.timeout_ms = 8000,
@@ -224,8 +226,7 @@ static void cfg_load(void)
 		else if (!strcmp(k, "primary")) cfg.primary = strcmp(v, "wifi") ? CH_USB : CH_WIFI;
 		else if (!strcmp(k, "ssid")) strlcpy_(cfg.ssid, v, sizeof cfg.ssid);
 		else if (!strcmp(k, "passphrase")) strlcpy_(cfg.pass, v, sizeof cfg.pass);
-		else if (!strcmp(k, "usb_functions")) strlcpy_(cfg.usb_on_fn, v, sizeof cfg.usb_on_fn);
-		else if (!strcmp(k, "usb_functions_off")) strlcpy_(cfg.usb_off_fn, v, sizeof cfg.usb_off_fn);
+		else if (!strcmp(k, "companion")) strlcpy_(cfg.companion, v, sizeof cfg.companion);
 		else if (!strcmp(k, "wifi_cmd_on")) strlcpy_(cfg.cmd_on[CH_WIFI], v, sizeof cfg.cmd_on[0]);
 		else if (!strcmp(k, "wifi_cmd_off")) strlcpy_(cfg.cmd_off[CH_WIFI], v, sizeof cfg.cmd_off[0]);
 		else if (!strcmp(k, "usb_cmd_on")) strlcpy_(cfg.cmd_on[CH_USB], v, sizeof cfg.cmd_on[0]);
@@ -251,16 +252,15 @@ static void cfg_load(void)
 /* -------------------------------------------------------------- commands */
 
 /*
- * Tether interfaces, matched against `ip -o -4 addr` output. wlan0 is the STA
- * interface and always has an address, so the Wi-Fi pattern starts at wlan1.
+ * Status: the Tethering service's own view. Lines look like
+ *     wlan0 - TetheredState - lastError = 0
+ * Note the hotspot may live on wlan0 itself when the chip has no STA/AP
+ * concurrency, so the Wi-Fi pattern must not exclude it.
  */
-#define RE_WIFI "wlan[1-9]|softap[0-9]|ap[0-9]|ap_br[a-z_0-9]*"
-#define RE_USB  "rndis[0-9]|usb[0-9]|ncm[0-9]"
-
 #define STATUS_CMD                                                             \
-	"A=$(ip -o -4 addr 2>/dev/null); W=OFF; U=OFF; "                       \
-	"echo \"$A\" | grep -qE '^[0-9]+: *(" RE_WIFI ") +inet ' && W=ON; "     \
-	"echo \"$A\" | grep -qE '^[0-9]+: *(" RE_USB ") +inet ' && U=ON; "      \
+	"T=$(dumpsys tethering 2>/dev/null); W=OFF; U=OFF; "                    \
+	"echo \"$T\" | grep -qE '^ *(wlan|softap|ap_br)[a-z_]*[0-9]+ - Tethered[S]tate' && W=ON; " \
+	"echo \"$T\" | grep -qE '^ *(rndis|usb|ncm)[0-9]+ - Tethered[S]tate' && U=ON; " \
 	"echo \"WIFI=$W\"; echo \"USB=$U\""
 
 static void cmd_for(int ch, int on, char *dst, size_t n)
@@ -270,21 +270,13 @@ static void cmd_for(int ch, int on, char *dst, size_t n)
 		strlcpy_(dst, ov, n);
 		return;
 	}
-	if (ch == CH_USB) {
-		/* adb stays in the function list either way — see file header. */
-		snprintf(dst, n, "svc usb setFunctions %s 2>&1",
-			 on ? cfg.usb_on_fn : cfg.usb_off_fn);
-	} else if (on) {
-		if (*cfg.ssid && *cfg.pass)
-			snprintf(dst, n, "cmd -w wifi start-softap '%s' wpa2 '%s' -b any 2>&1",
-				 cfg.ssid, cfg.pass);
-		else if (*cfg.ssid)
-			snprintf(dst, n, "cmd -w wifi start-softap '%s' open 2>&1", cfg.ssid);
-		else
-			snprintf(dst, n, "cmd -w wifi start-softap 2>&1");
-	} else {
-		snprintf(dst, n, "cmd -w wifi stop-softap 2>&1");
-	}
+	/* --include-stopped-packages: a freshly installed app that has never been
+	 * opened is in the "stopped" state and would otherwise be skipped. The
+	 * receiver answers through the broadcast result, which am prints. */
+	snprintf(dst, n,
+		 "am broadcast --user current --include-stopped-packages "
+		 "-n %s/.TetherReceiver -a %s.SET --es channel %s --es state %s 2>&1",
+		 cfg.companion, cfg.companion, ch_name[ch], on ? "on" : "off");
 }
 
 static void status_cmd(char *dst, size_t n)
@@ -292,6 +284,43 @@ static void status_cmd(char *dst, size_t n)
 	strlcpy_(dst, *cfg.cmd_status ? cfg.cmd_status : STATUS_CMD, n);
 }
 
+/*
+ * Interpret the output of a switch command. Returns 0 on success, else fills
+ * `msg` with something worth showing in the tooltip.
+ *   am prints:  Broadcast completed: result=1, data="started"
+ *   result=1 accepted, result=2 refused (data says why), result=0 no receiver.
+ */
+static int action_failed(const char *out, int exit_status, char *msg, size_t n)
+{
+	const char *r = strstr(out, "result=");
+	if (r) {
+		int code = atoi(r + 7);
+		const char *d = strstr(r, "data=\"");
+		if (code == 1)
+			return 0;
+		if (code == 0) {
+			snprintf(msg, n, "companion app not found — run companion/install.sh");
+			return 1;
+		}
+		if (d) {
+			const char *e = strchr(d + 6, '"');
+			size_t l = e ? (size_t)(e - d - 6) : strlen(d + 6);
+			if (l >= n) l = n - 1;
+			memcpy(msg, d + 6, l);
+			msg[l] = '\0';
+		} else {
+			snprintf(msg, n, "companion refused (result=%d)", code);
+		}
+		return 1;
+	}
+	if (exit_status != 0 || looks_like_failure(out)) {
+		first_line(out, msg, n);
+		if (!*msg)
+			snprintf(msg, n, "command failed (exit %d)", exit_status);
+		return 1;
+	}
+	return 0;
+}
 /* ------------------------------------------------------------- adb jobs */
 
 enum { JOB_NONE = 0, JOB_STATUS, JOB_ACT };
@@ -461,6 +490,7 @@ static long long next_poll_at;
 static int fast_polls;
 static int pend_ch = -1, pend_want;      /* queued action */
 static int expect_ch = -1, expect_want;
+static int expect_retried;           /* one automatic re-request per action */
 static long long expect_until;
 
 #define ERR_SHOW_MS 12000
@@ -506,9 +536,11 @@ static void pump(void)
 		int ch = pend_ch, want = pend_want;
 		cmd_for(ch, want, cmd, sizeof cmd);
 		pend_ch = -1;
+		if (ch != expect_ch || want != expect_want)
+			expect_retried = 0;
 		expect_ch = ch;
 		expect_want = want;
-		expect_until = now_ms() + 8000;
+		expect_until = now_ms() + 12000;
 		busy_ch = ch;
 		icon_refresh();
 		job_start(JOB_ACT, ch, want, cmd);
@@ -569,6 +601,15 @@ static void job_finish(int exit_status)
 					expect_ch = -1;
 					busy_ch = -1;
 					fast_polls = 0;
+				} else if (now_ms() > expect_until && !expect_retried) {
+					/* Accepted but nothing happened: seen when a Wi-Fi start
+					 * races the STA teardown. One re-request fixes it. */
+					logmsg("%s did not come up, retrying once", ch_label[expect_ch]);
+					expect_retried = 1;
+					pend_ch = expect_ch;
+					pend_want = expect_want;
+					pump();
+					return;
 				} else if (now_ms() > expect_until) {
 					if (!*last_err) {
 						char m[160];
@@ -594,12 +635,10 @@ static void job_finish(int exit_status)
 	}
 
 	/* JOB_ACT */
-	if (exit_status != 0 || looks_like_failure(out)) {
+	{
 		char m[200];
-		first_line(out, m, sizeof m);
-		if (!*m)
-			snprintf(m, sizeof m, "%s failed (exit %d)", ch_label[ch],
-				 exit_status);
+		if (!action_failed(out, exit_status, m, sizeof m))
+			goto accepted;
 		set_error(m);
 		logmsg("action failed: %s", last_err);
 		notify_user("Tethering failed", last_err);
@@ -609,7 +648,8 @@ static void job_finish(int exit_status)
 		schedule_poll(0);
 		return;
 	}
-	(void)want;
+accepted:
+	(void)ch; (void)want;
 	schedule_poll(1);       /* accepted — confirm by polling quickly */
 }
 
@@ -1617,12 +1657,13 @@ static int cmd_set(int ch, int want)   /* want -1 = toggle */
 		return 0;
 	}
 	cmd_for(ch, want, cmd, sizeof cmd);
-	run_adb_shell(cmd, out, sizeof out);
-	if (looks_like_failure(out)) {
+	{
 		char e[200];
-		first_line(out, e, sizeof e);
-		fprintf(stderr, "%s: %s\n", ch_name[ch], e);
-		return 1;
+		int rc = run_adb_shell(cmd, out, sizeof out);
+		if (action_failed(out, rc, e, sizeof e)) {
+			fprintf(stderr, "%s: %s\n", ch_name[ch], e);
+			return 1;
+		}
 	}
 	for (tries = 0; tries < 10; tries++) {
 		msleep(700);
@@ -1660,12 +1701,13 @@ static int cmd_probe(void)
 			continue;
 		}
 		cmd_for(ch, 1, cmd, sizeof cmd);
-		run_adb_shell(cmd, out, sizeof out);
-		if (looks_like_failure(out)) {
-			char e[160];
-			first_line(out, e, sizeof e);
-			printf("rejected: %s\n", e);
-			continue;
+		{
+			char e[200];
+			int rc = run_adb_shell(cmd, out, sizeof out);
+			if (action_failed(out, rc, e, sizeof e)) {
+				printf("rejected: %s\n", e);
+				continue;
+			}
 		}
 		for (tries = 0; tries < 8; tries++) {
 			msleep(700);
@@ -1687,12 +1729,10 @@ static int cmd_probe(void)
 
 	printf("\n");
 	if (!ok[CH_WIFI] && !ok[CH_USB]) {
-		printf("Neither channel is reachable over plain adb.\n"
-		       "On a non-rooted phone `cmd wifi start-softap` is privileged, and\n"
-		       "tethering is restricted for secondary Android users. Options:\n"
-		       "  - switch the phone to its primary/owner user\n"
-		       "  - drive a companion automation app and set wifi_cmd_on/off in\n"
-		       "    %s\n", cfg_path);
+		printf("Neither channel could be started.\n"
+		       "Is the companion app installed and granted? Run companion/install.sh\n"
+		       "with the phone attached; it also prints the phone's own refusal reason.\n"
+		       "Config: %s\n", cfg_path);
 		return 1;
 	}
 	if (ok[CH_USB] && !ok[CH_WIFI])
