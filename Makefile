@@ -9,8 +9,8 @@ CFLAGS  += -std=c11 -Wall -Wextra -Wno-unused-parameter $(shell pkg-config --cfl
 LDFLAGS += -Wl,-O1,--as-needed
 LDLIBS   = $(shell pkg-config --libs $(PKGS))
 
-BIN = hotspot-switcher
-SRC = src/hotspot-switcher.c
+BIN = tetherbar
+SRC = src/tetherbar.c
 
 all: $(BIN)
 
@@ -24,12 +24,12 @@ release: $(BIN)
 
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/$(BIN)
-	install -Dm644 systemd/hotspot-switcher.service \
-		$(DESTDIR)$(UNITDIR)/hotspot-switcher.service
+	install -Dm644 systemd/tetherbar.service \
+		$(DESTDIR)$(UNITDIR)/tetherbar.service
 	@echo
 	@echo "Installed $(BINDIR)/$(BIN)"
 	@echo "Next:  make companion   # build + install the on-phone app (phone attached)"
-	@echo "       make enable      # autostart with the i3 session"
+	@echo "       make enable      # optional: autostart via systemd"
 
 # The on-phone half. Needs the Android SDK build-tools + a platform jar
 # (ANDROID_HOME) and the phone attached with USB debugging on.
@@ -40,18 +40,18 @@ companion/tetherctl.apk: companion/AndroidManifest.xml \
 		$(wildcard companion/src/dev/devj/tetherctl/*.java)
 	./companion/build.sh
 
-# Autostart: bind to graphical-session.target, which this machine's i3 config
-# already pulls up via i3-session.target.
+# Autostart: bind to graphical-session.target. Plain i3 never reaches it on its
+# own; see README for a session target that pulls it up.
 enable:
 	systemctl --user daemon-reload
-	systemctl --user enable --now hotspot-switcher.service
-	@systemctl --user --no-pager status hotspot-switcher.service | head -n 5 || true
+	systemctl --user enable --now tetherbar.service
+	@systemctl --user --no-pager status tetherbar.service | head -n 5 || true
 
 disable:
-	systemctl --user disable --now hotspot-switcher.service || true
+	systemctl --user disable --now tetherbar.service || true
 
 uninstall: disable
-	rm -f $(DESTDIR)$(BINDIR)/$(BIN) $(DESTDIR)$(UNITDIR)/hotspot-switcher.service
+	rm -f $(DESTDIR)$(BINDIR)/$(BIN) $(DESTDIR)$(UNITDIR)/tetherbar.service
 	systemctl --user daemon-reload
 
 clean:

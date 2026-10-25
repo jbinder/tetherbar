@@ -1,5 +1,5 @@
 /*
- * hotspot-switcher — tray control for an Android phone's tethering, over USB adb.
+ * tetherbar — tray control for an Android phone's tethering, over USB adb.
  *
  * Two independent channels are exposed: the Wi-Fi hotspot (softap) and USB
  * tethering (rndis/ncm). Each has its own on/off command and its own indicator
@@ -78,7 +78,7 @@ static void logmsg(const char *fmt, ...)
 	va_list ap;
 	if (!verbose)
 		return;
-	fprintf(stderr, "[hotspot-switcher] ");
+	fprintf(stderr, "[tetherbar] ");
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -89,7 +89,7 @@ static void logmsg(const char *fmt, ...)
 static void die(const char *fmt, ...)
 {
 	va_list ap;
-	fprintf(stderr, "hotspot-switcher: ");
+	fprintf(stderr, "tetherbar: ");
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -229,9 +229,9 @@ static void cfg_default_path(void)
 	const char *xdg = getenv("XDG_CONFIG_HOME");
 	const char *home = getenv("HOME");
 	if (xdg && *xdg)
-		snprintf(cfg_path, sizeof cfg_path, "%s/hotspot-switcher/config", xdg);
+		snprintf(cfg_path, sizeof cfg_path, "%s/tetherbar/config", xdg);
 	else
-		snprintf(cfg_path, sizeof cfg_path, "%s/.config/hotspot-switcher/config",
+		snprintf(cfg_path, sizeof cfg_path, "%s/.config/tetherbar/config",
 			 home ? home : ".");
 }
 
@@ -479,9 +479,9 @@ static void spawn_detached(const char *file, char *const argv[])
 
 static void notify_user(const char *title, const char *body)
 {
-	char *argv[] = { (char *)"notify-send", (char *)"-a", (char *)"hotspot-switcher",
+	char *argv[] = { (char *)"notify-send", (char *)"-a", (char *)"tetherbar",
 			 (char *)"-h",
-			 (char *)"string:x-canonical-private-synchronous:hotspot-switcher",
+			 (char *)"string:x-canonical-private-synchronous:tetherbar",
 			 (char *)title, (char *)body, NULL };
 	if (cfg.notify)
 		spawn_detached("notify-send", argv);
@@ -1546,9 +1546,9 @@ static void try_dock(void)
 
 	win = XCreateWindow(dpy, root, 0, 0, icon_w, icon_h, 0, depth, InputOutput,
 			    vis, attr_mask, &at);
-	XStoreName(dpy, win, "hotspot-switcher");
-	ch.res_name = (char *)"hotspot-switcher";
-	ch.res_class = (char *)"Hotspot-switcher";
+	XStoreName(dpy, win, "tetherbar");
+	ch.res_name = (char *)"tetherbar";
+	ch.res_class = (char *)"Tetherbar";
 	XSetClassHint(dpy, win, &ch);
 	XChangeProperty(dpy, win, a_xembed_info, a_xembed_info, 32, PropModeReplace,
 			(unsigned char *)xembed_info, 2);
@@ -2162,9 +2162,9 @@ static void on_signal(int sig) { (void)sig; running = 0; }
 static void usage(void)
 {
 	printf(
-"hotspot-switcher " VERSION " — tray control for a USB-attached Android phone\n"
+"tetherbar " VERSION " — tray control for a USB-attached Android phone\n"
 "\n"
-"Usage: hotspot-switcher [options]\n"
+"Usage: tetherbar [options]\n"
 "\n"
 "  (no options)       run the tray icon\n"
 "  --probe            test which channels this phone allows over adb\n"
@@ -2239,7 +2239,7 @@ int main(int argc, char **argv)
 				else die("unknown channel: %s (use wifi or usb)", c);
 			}
 		} else if (!strcmp(a, "-V") || !strcmp(a, "--version")) {
-			printf("hotspot-switcher " VERSION "\n");
+			printf("tetherbar " VERSION "\n");
 			return 0;
 		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
 			usage();
@@ -2269,7 +2269,7 @@ int main(int argc, char **argv)
 	/* --- tray mode --- */
 	tray_mode = 1;
 	rt = getenv("XDG_RUNTIME_DIR");
-	snprintf(lockpath, sizeof lockpath, "%s/hotspot-switcher.lock",
+	snprintf(lockpath, sizeof lockpath, "%s/tetherbar.lock",
 		 rt && *rt ? rt : "/tmp");
 	lock_fd = open(lockpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) < 0)

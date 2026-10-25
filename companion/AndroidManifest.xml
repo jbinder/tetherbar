@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Tether Control: a headless companion for hotspot-switcher.
+  Tether Control: a headless companion for tetherbar.
 
   It exists because an unprivileged adb shell cannot start tethering on stock
   Android, but an app holding WRITE_SETTINGS can (that permission is what the

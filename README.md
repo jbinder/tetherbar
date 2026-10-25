@@ -1,12 +1,12 @@
-# hotspot-switcher
+# tetherbar
 
-A tray icon for Arch Linux / i3wm that switches an Android phone's tethering on
+A system tray icon for X11 desktops (i3, polybar, xfce, …) that switches an Android phone's tethering on
 and off over USB `adb`, and shows at a glance whether the phone is attached and
 what is currently tethering — the Wi-Fi hotspot, USB tethering, or both.
 
 It comes in two parts:
 
-- **`hotspot-switcher`** — the tray daemon on the laptop. C against libX11 and
+- **`tetherbar`** — the tray daemon on the laptop. C against libX11 and
   cairo only, ~6 MB resident, one thread, no polling while the phone is
   unplugged.
 - **Tether Control** (`companion/`) — a 13 KB headless Android app. It exists
@@ -24,7 +24,7 @@ It comes in two parts:
     make
     make install        # daemon → ~/.local/bin, systemd --user unit
     make companion      # build the app and install it on the attached phone
-    make enable         # autostart with the i3 session
+    make enable         # optional: autostart via systemd (see below)
 
 `make companion` needs the Android SDK build-tools and a platform jar
 (`ANDROID_HOME`, default `/opt/android-sdk`), a JDK, and the phone attached with
@@ -33,16 +33,32 @@ phone's *current* Android user, grants `WRITE_SETTINGS`, relaxes the hidden-API
 check so the app can reach TetheringManager, and runs a dry request so any
 refusal shows up in your terminal rather than as a red tray icon.
 
-`make enable` binds the unit to `graphical-session.target`. On i3 that target is
-only reached if your i3 config hands the session environment to systemd — this
-repo assumes the arrangement you already have:
+Requirements: an X11 session with an XEmbed system tray (i3bar, polybar,
+xfce4-panel, awesome, Plasma on X11, …), `adb`, and libX11 + cairo to build.
+Wayland trays (swaybar, waybar) speak only StatusNotifierItem and are not
+supported. Nothing is distro-specific.
+
+The simplest autostart is to skip systemd and start it from your window
+manager, e.g. in the i3 config:
+
+    exec --no-startup-id tetherbar
+
+`make enable` instead binds a systemd user unit to `graphical-session.target`.
+Most desktop environments reach that target on their own; plain i3 does not,
+because `graphical-session.target` refuses a manual start. One way to get
+there is a small target of your own that binds to it,
+`~/.config/systemd/user/i3-session.target`:
+
+    [Unit]
+    Description=i3 session
+    BindsTo=graphical-session.target
+    Wants=graphical-session-pre.target
+    After=graphical-session-pre.target
+
+started from the i3 config once the environment is handed over:
 
     exec --no-startup-id "systemctl --user import-environment DISPLAY XAUTHORITY; \
                           systemctl --user start i3-session.target"
-
-If you would rather not involve systemd, `make disable` and add this instead:
-
-    exec --no-startup-id hotspot-switcher
 
 ## Using it
 
@@ -55,18 +71,18 @@ If you would rather not involve systemd, `make disable` and add this instead:
 
 From the shell, or an i3 keybinding:
 
-    hotspot-switcher --status            # wifi=off usb=on
-    hotspot-switcher --toggle            # flips the primary channel
-    hotspot-switcher --toggle wifi
-    hotspot-switcher --on usb
-    hotspot-switcher --probe             # try both channels, report what works
-    hotspot-switcher --adb-wifi          # adb over Wi-Fi; prints 192.168.1.23:5555
-    hotspot-switcher --adb-wifi off      # back to USB-only adb
-    hotspot-switcher --render sheet.png  # preview icon colours
+    tetherbar --status            # wifi=off usb=on
+    tetherbar --toggle            # flips the primary channel
+    tetherbar --toggle wifi
+    tetherbar --on usb
+    tetherbar --probe             # try both channels, report what works
+    tetherbar --adb-wifi          # adb over Wi-Fi; prints 192.168.1.23:5555
+    tetherbar --adb-wifi off      # back to USB-only adb
+    tetherbar --render sheet.png  # preview icon colours
 
 For example:
 
-    bindsym $mod+Shift+t exec --no-startup-id hotspot-switcher --toggle
+    bindsym $mod+Shift+t exec --no-startup-id tetherbar --toggle
 
 Note that on phones without STA+AP concurrency (most mid-range ones), starting
 the hotspot disconnects the phone from its own Wi-Fi network — that is Android,
@@ -146,7 +162,7 @@ admin-user check.
 
 ## If the hotspot refuses
 
-Run `hotspot-switcher --probe`. The companion returns the service's own error,
+Run `tetherbar --probe`. The companion returns the service's own error,
 spelled out — e.g. *carrier entitlement/provisioning failed* if your carrier
 blocks tethering, or *WRITE_SETTINGS not granted* if the appops grant was lost
 (re-run `make companion`). A red icon shows the same text in its tooltip for
@@ -166,7 +182,7 @@ and writes its pattern as `Tethered[S]tate` so it can never match itself.
 
 ## Configuration
 
-`~/.config/hotspot-switcher/config`, in `key = value` lines. See
+`~/.config/tetherbar/config`, in `key = value` lines. See
 [`config.example`](config.example) — every key is documented there, including
 raw `wifi_cmd_*` / `usb_cmd_*` overrides for rooted phones that want to bypass
 the companion.

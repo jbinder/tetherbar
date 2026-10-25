@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
 BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
 PLATFORM="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar"
-KEYSTORE="${TETHERCTL_KEYSTORE:-$HOME/.local/share/hotspot-switcher/tetherctl.jks}"
+KEYSTORE="${TETHERCTL_KEYSTORE:-$HOME/.local/share/tetherbar/tetherctl.jks}"
 KEYPASS="${TETHERCTL_KEYPASS:-tetherctl-local}"
 
 echo "build-tools: $BT"
@@ -39,7 +39,7 @@ if [ ! -f "$KEYSTORE" ]; then
     mkdir -p "$(dirname "$KEYSTORE")"
     keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYPASS" -keypass "$KEYPASS" \
         -alias tetherctl -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=hotspot-switcher tetherctl" >/dev/null
+        -dname "CN=tetherbar tetherctl" >/dev/null
     echo "created signing key $KEYSTORE"
 fi
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk

@@ -1,5 +1,5 @@
-# hotspot-switcher configuration
-# Copy to ~/.config/hotspot-switcher/config — every key is optional.
+# tetherbar configuration
+# Copy to ~/.config/tetherbar/config — every key is optional.
 
 # Which channel the tray icon's left click toggles: usb | wifi
 primary = usb
@@ -42,7 +42,7 @@ primary = usb
 #notify = on             # desktop notification on state change
 
 # ---------------------------------------------------------------- colours
-# Preview any change with:  hotspot-switcher --render /tmp/sheet.png 22
+# Preview any change with:  tetherbar --render /tmp/sheet.png 22
 #color_on     = #6ec46e   # Wi-Fi hotspot active (arcs)
 #color_usb    = #5aa9e0   # USB tethering active (plug badge)
 #color_off    = #a6acb4   # phone present, nothing tethering

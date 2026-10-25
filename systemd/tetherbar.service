@@ -1,14 +1,13 @@
 [Unit]
-Description=Hotspot switcher tray icon
-# i3 does not reach graphical-session.target by itself; this machine's i3 config
-# imports DISPLAY/XAUTHORITY into the user manager and starts i3-session.target,
-# which pulls graphical-session.target up. Binding here inherits that.
+Description=Tetherbar tray icon
+# Needs DISPLAY in the user manager and graphical-session.target reached. Most
+# desktops do both; plain i3 needs a session target of its own (see README).
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/hotspot-switcher
+ExecStart=%h/.local/bin/tetherbar
 Restart=on-failure
 RestartSec=3
 Nice=5

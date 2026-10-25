@@ -1,0 +1,4 @@
+/tetherbar
+companion/build/
+companion/*.apk
+companion/*.apk.idsig
