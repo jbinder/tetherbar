@@ -23,6 +23,12 @@
  *    `Tethered[S]tate` so it cannot match its own command text if that ever
  *    shows up in a dump. (Do NOT use `dumpsys wifi` for this: it embeds adbd's
  *    log buffer, which echoes the command line being run.)
+ *  - Wireless debugging is classic `adb tcpip`: adbd restarts listening on a
+ *    TCP port as well as USB. No pairing is needed, since this laptop's key is
+ *    already authorised over USB. The phone drops off USB for a moment while
+ *    adbd restarts; track-devices sees it come back. The `adb connect` line
+ *    goes on the clipboard: the tray owns CLIPBOARD and PRIMARY itself from a
+ *    hidden window, the one-shot CLI hands it to xclip.
  */
 #define _GNU_SOURCE
 #include <X11/Xatom.h>
@@ -50,7 +56,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "1.2.0"
+#define VERSION "1.3.0"
 
 enum { CH_WIFI = 0, CH_USB, CH_N };
 static const char *ch_name[CH_N] = { "wifi", "usb" };
@@ -116,8 +122,8 @@ static char *trim(char *s)
 	return s;
 }
 
-/* Value of a "KEY=VAL" line in `out`; returns -1 if absent, else 0/1. */
-static int kv_flag(const char *out, const char *key)
+/* Find a "KEY=VAL" line in `out`; returns VAL's length (-1 if absent). */
+static int kv_find(const char *out, const char *key, const char **val)
 {
 	size_t kl = strlen(key);
 	const char *p = out;
@@ -127,19 +133,41 @@ static int kv_flag(const char *out, const char *key)
 		while (len && (p[len - 1] == '\r' || p[len - 1] == ' '))
 			len--;
 		if (len > kl && !strncmp(p, key, kl) && p[kl] == '=') {
-			const char *v = p + kl + 1;
-			size_t vl = len - kl - 1;
-			if (vl == 2 && !strncmp(v, "ON", 2))
-				return 1;
-			if (vl == 3 && !strncmp(v, "OFF", 3))
-				return 0;
-			return -1;
+			*val = p + kl + 1;
+			return (int)(len - kl - 1);
 		}
 		if (!e)
 			break;
 		p = e + 1;
 	}
 	return -1;
+}
+
+/* Value of a "KEY=ON|OFF" line in `out`; returns -1 if absent, else 0/1. */
+static int kv_flag(const char *out, const char *key)
+{
+	const char *v;
+	int vl = kv_find(out, key, &v);
+	if (vl == 2 && !strncmp(v, "ON", 2))
+		return 1;
+	if (vl == 3 && !strncmp(v, "OFF", 3))
+		return 0;
+	return -1;
+}
+
+/* Copy a "KEY=VAL" value into dst; returns -1 (dst empty) if absent. */
+static int kv_str(const char *out, const char *key, char *dst, size_t n)
+{
+	const char *v;
+	int vl = kv_find(out, key, &v);
+	dst[0] = '\0';
+	if (vl < 0)
+		return -1;
+	if ((size_t)vl >= n)
+		vl = (int)n - 1;
+	memcpy(dst, v, (size_t)vl);
+	dst[vl] = '\0';
+	return 0;
 }
 
 static void first_line(const char *src, char *dst, size_t n)
@@ -171,6 +199,7 @@ struct cfg {
 	char cmd_on[CH_N][512];
 	char cmd_off[CH_N][512];
 	char cmd_status[768];
+	int adb_tcp_port;             /* wireless debugging port */
 	int poll_ms, fast_poll_ms, timeout_ms;
 	char col_on[16], col_off[16], col_absent[16], col_busy[16], col_err[16], col_usb[16];
 	int notify;
@@ -180,6 +209,7 @@ static struct cfg cfg = {
 	.adb = "adb",
 	.primary = CH_USB,
 	.companion = "dev.devj.tetherctl",
+	.adb_tcp_port = 5555,
 	.poll_ms = 4000,
 	.fast_poll_ms = 900,
 	.timeout_ms = 8000,
@@ -232,6 +262,7 @@ static void cfg_load(void)
 		else if (!strcmp(k, "usb_cmd_on")) strlcpy_(cfg.cmd_on[CH_USB], v, sizeof cfg.cmd_on[0]);
 		else if (!strcmp(k, "usb_cmd_off")) strlcpy_(cfg.cmd_off[CH_USB], v, sizeof cfg.cmd_off[0]);
 		else if (!strcmp(k, "cmd_status")) strlcpy_(cfg.cmd_status, v, sizeof cfg.cmd_status);
+		else if (!strcmp(k, "adb_tcp_port")) cfg.adb_tcp_port = atoi(v);
 		else if (!strcmp(k, "poll_ms")) cfg.poll_ms = atoi(v);
 		else if (!strcmp(k, "fast_poll_ms")) cfg.fast_poll_ms = atoi(v);
 		else if (!strcmp(k, "timeout_ms")) cfg.timeout_ms = atoi(v);
@@ -247,6 +278,7 @@ static void cfg_load(void)
 	if (cfg.poll_ms < 500) cfg.poll_ms = 500;
 	if (cfg.fast_poll_ms < 300) cfg.fast_poll_ms = 300;
 	if (cfg.timeout_ms < 1000) cfg.timeout_ms = 1000;
+	if (cfg.adb_tcp_port < 1 || cfg.adb_tcp_port > 65535) cfg.adb_tcp_port = 5555;
 }
 
 /* -------------------------------------------------------------- commands */
@@ -279,9 +311,23 @@ static void cmd_for(int ch, int on, char *dst, size_t n)
 		 cfg.companion, cfg.companion, ch_name[ch], on ? "on" : "off");
 }
 
+/*
+ * Wireless debugging: adbd records its TCP port in service.adb.tcp.port when
+ * `adb tcpip` restarts it, and sets it back to 0 on `adb usb`. The address is
+ * the phone's IPv4 on its Wi-Fi interface (wlan*, or the AP interface while
+ * the hotspot is on).
+ */
+#define ADBW_STATUS_CMD                                                        \
+	"echo \"ADB_TCP=$(getprop service.adb.tcp.port)\"; "                     \
+	"echo \"ADB_IP=$(ip -4 -o addr 2>/dev/null | "                           \
+	"sed -nE 's/^[0-9]+: *(s?wlan|ap)[0-9]+ +inet ([0-9.]+).*/\\2/p' | head -n1)\""
+
 static void status_cmd(char *dst, size_t n)
 {
-	strlcpy_(dst, *cfg.cmd_status ? cfg.cmd_status : STATUS_CMD, n);
+	if (*cfg.cmd_status)
+		snprintf(dst, n, "{ %s; }; " ADBW_STATUS_CMD, cfg.cmd_status);
+	else
+		strlcpy_(dst, STATUS_CMD "; " ADBW_STATUS_CMD, n);
 }
 
 /*
@@ -323,12 +369,12 @@ static int action_failed(const char *out, int exit_status, char *msg, size_t n)
 }
 /* ------------------------------------------------------------- adb jobs */
 
-enum { JOB_NONE = 0, JOB_STATUS, JOB_ACT };
+enum { JOB_NONE = 0, JOB_STATUS, JOB_ACT, JOB_ADBW };
 
 struct job {
 	int type;
 	int ch;                 /* JOB_ACT: channel being switched */
-	int want;               /* JOB_ACT: desired state */
+	int want;               /* JOB_ACT/JOB_ADBW: desired state */
 	pid_t pid;
 	int fd;
 	long long deadline;
@@ -352,12 +398,13 @@ static void job_reset(void)
 	job.out[0] = '\0';
 }
 
-static void job_start(int type, int ch, int want, const char *remote)
+/* Run `adb -s <serial> <args...>` in the background as the current job. */
+static void job_spawn(int type, int ch, int want, char *const args[])
 {
 	int pfd[2];
 	pid_t pid;
 
-	if (job_running() || !*dev_serial || !*remote)
+	if (job_running() || !*dev_serial)
 		return;
 	if (pipe(pfd) < 0)
 		return;
@@ -373,7 +420,13 @@ static void job_start(int type, int ch, int want, const char *remote)
 		dup2(pfd[1], STDERR_FILENO);
 		close(pfd[0]);
 		close(pfd[1]);
-		execlp(cfg.adb, cfg.adb, "-s", dev_serial, "shell", remote, (char *)NULL);
+		{
+			char *argv[8] = { cfg.adb, (char *)"-s", dev_serial };
+			int i;
+			for (i = 0; args[i] && i < 4; i++)
+				argv[3 + i] = args[i];
+			execvp(cfg.adb, argv);
+		}
 		_exit(127);
 	}
 	close(pfd[1]);
@@ -387,7 +440,23 @@ static void job_start(int type, int ch, int want, const char *remote)
 	job.olen = 0;
 	job.out[0] = '\0';
 	job.deadline = now_ms() + cfg.timeout_ms;
-	logmsg("job type=%d ch=%d: %s", type, ch, remote);
+	logmsg("job type=%d ch=%d: %s %s", type, ch, args[0], args[1] ? args[1] : "");
+}
+
+static void job_start(int type, int ch, int want, const char *remote)
+{
+	char *args[] = { (char *)"shell", (char *)remote, NULL };
+	if (*remote)
+		job_spawn(type, ch, want, args);
+}
+
+/* `adb tcpip PORT` / `adb usb` — both restart adbd on the phone. */
+static void adbw_args(int on, char port[8], char *args[3])
+{
+	snprintf(port, 8, "%d", cfg.adb_tcp_port);
+	args[0] = (char *)(on ? "tcpip" : "usb");
+	args[1] = on ? port : NULL;
+	args[2] = NULL;
 }
 
 /* Fire-and-forget helper; double fork so we never have to reap it. */
@@ -492,6 +561,11 @@ static int pend_ch = -1, pend_want;      /* queued action */
 static int expect_ch = -1, expect_want;
 static int expect_retried;           /* one automatic re-request per action */
 static long long expect_until;
+static int adbw_port = -1;               /* wireless debugging: -1 ?, 0 off, else port */
+static char adbw_ip[48];                 /* phone's Wi-Fi address */
+static int pend_adbw = -1;               /* queued wireless-debugging switch */
+static int adbw_expect = -1;             /* awaited state; survives the adbd restart */
+static long long adbw_until;
 
 #define ERR_SHOW_MS 12000
 
@@ -527,7 +601,7 @@ static void schedule_poll(int fast)
 
 static void pump(void)
 {
-	char cmd[768];
+	char cmd[1024];
 
 	if (job_running() || !*dev_serial)
 		return;
@@ -544,6 +618,16 @@ static void pump(void)
 		busy_ch = ch;
 		icon_refresh();
 		job_start(JOB_ACT, ch, want, cmd);
+		return;
+	}
+	if (pend_adbw >= 0) {
+		char port[8], *args[3];
+		adbw_args(pend_adbw, port, args);
+		adbw_expect = pend_adbw;
+		adbw_until = now_ms() + 15000;
+		pend_adbw = -1;
+		icon_refresh();
+		job_spawn(JOB_ADBW, -1, adbw_expect, args);
 		return;
 	}
 	if (now_ms() >= next_poll_at) {
@@ -569,6 +653,60 @@ static void toggle_ch(int ch)
 	request(ch, ch_on[ch] == 1 ? 0 : 1);
 }
 
+static int adbw_busy(void) { return adbw_expect >= 0 && now_ms() <= adbw_until; }
+
+static void toggle_adbw(void)
+{
+	if (!*dev_serial || busy_ch >= 0 || adbw_busy())
+		return;
+	last_err[0] = '\0';
+	pend_adbw = adbw_port > 0 ? 0 : 1;
+	pump();
+}
+
+/* "192.168.1.23:5555", or a fallback when the phone has no Wi-Fi address. */
+static void adbw_addr(char *dst, size_t n)
+{
+	if (*adbw_ip)
+		snprintf(dst, n, "%s:%d", adbw_ip, adbw_port);
+	else
+		snprintf(dst, n, "port %d, no Wi-Fi address", adbw_port);
+}
+
+static void clip_set(const char *text);
+
+static void adbw_update(const char *out)
+{
+	char port[16];
+
+	if (kv_str(out, "ADB_TCP", port, sizeof port) < 0)
+		return;
+	adbw_port = atoi(port) > 0 ? atoi(port) : 0;
+	kv_str(out, "ADB_IP", adbw_ip, sizeof adbw_ip);
+	if (adbw_expect < 0)
+		return;
+	if ((adbw_port > 0) == adbw_expect) {
+		char addr[80], msg[160];
+		adbw_addr(addr, sizeof addr);
+		if (adbw_expect && *adbw_ip) {
+			char line[96];
+			snprintf(line, sizeof line, "adb connect %s", addr);
+			clip_set(line);
+			snprintf(msg, sizeof msg, "Wireless debugging on — copied:\n%s", line);
+		} else if (adbw_expect)
+			snprintf(msg, sizeof msg, "Wireless debugging on (%s)", addr);
+		else
+			snprintf(msg, sizeof msg, "Wireless debugging off");
+		notify_user("ADB", msg);
+		adbw_expect = -1;
+		fast_polls = 0;
+	} else if (now_ms() > adbw_until) {
+		set_error("wireless debugging: adbd did not switch");
+		notify_user("ADB", last_err);
+		adbw_expect = -1;
+	}
+}
+
 static void job_finish(int exit_status)
 {
 	int type = job.type, ch = job.ch, want = job.want;
@@ -583,12 +721,33 @@ static void job_finish(int exit_status)
 		busy_ch = -1;
 		expect_ch = -1;
 		ch_on[CH_WIFI] = ch_on[CH_USB] = -1;
+		adbw_port = -1;
 		icon_refresh();
+		if (adbw_expect >= 0)
+			schedule_poll(1);
+		return;
+	}
+
+	if (type == JOB_ADBW) {
+		/* adb prints "restarting in TCP mode port: 5555" / "restarting in
+		 * USB mode"; anything starting "error:" is a refusal. */
+		if (exit_status != 0 || strstr(out, "error")) {
+			char m[200], l[160];
+			first_line(out, l, sizeof l);
+			snprintf(m, sizeof m, "wireless debugging: %s",
+				 *l ? l : "adb failed");
+			set_error(m);
+			notify_user("ADB", last_err);
+			adbw_expect = -1;
+		}
+		icon_refresh();
+		schedule_poll(1);
 		return;
 	}
 
 	if (type == JOB_STATUS) {
 		int w = kv_flag(out, "WIFI"), u = kv_flag(out, "USB");
+		adbw_update(out);
 		if (w >= 0 || u >= 0) {
 			if (w >= 0) ch_on[CH_WIFI] = w;
 			if (u >= 0) ch_on[CH_USB] = u;
@@ -732,6 +891,10 @@ static void on_device_list(const char *payload)
 	busy_ch = -1;
 	fast_polls = 0;
 	ch_on[CH_WIFI] = ch_on[CH_USB] = -1;
+	adbw_port = -1;
+	pend_adbw = -1;
+	if (adbw_expect >= 0 && now_ms() > adbw_until)
+		adbw_expect = -1;
 	if (job_running()) {
 		kill(-job.pid, SIGKILL);
 		waitpid(job.pid, NULL, 0);
@@ -982,13 +1145,22 @@ static const char *onoff(int v) { return v < 0 ? "?" : v ? "on" : "off"; }
 
 static void status_text(char *dst, size_t n)
 {
-	if (!*dev_serial)
+	if (!*dev_serial && adbw_busy())
+		snprintf(dst, n, "Wireless debugging: waiting for adbd to restart…");
+	else if (!*dev_serial)
 		snprintf(dst, n, "No phone connected over USB");
 	else if (busy_ch >= 0)
 		snprintf(dst, n, "%s: switching…", ch_label[busy_ch]);
+	else if (adbw_busy())
+		snprintf(dst, n, "Wireless debugging: switching…");
 	else if (*last_err)
 		snprintf(dst, n, "Error: %s", last_err);
-	else
+	else if (adbw_port > 0) {
+		char addr[80];
+		adbw_addr(addr, sizeof addr);
+		snprintf(dst, n, "%s — Wi-Fi hotspot: %s, USB tethering: %s, adb: %s",
+			 dev_serial, onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]), addr);
+	} else
 		snprintf(dst, n, "%s — Wi-Fi hotspot: %s, USB tethering: %s",
 			 dev_serial, onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]));
 }
@@ -1078,7 +1250,7 @@ static void tip_show(void)
 
 /* ---------------------------------------------------------------- menu */
 
-enum { MA_NONE = 0, MA_WIFI, MA_USB, MA_REFRESH, MA_ADB, MA_QUIT };
+enum { MA_NONE = 0, MA_WIFI, MA_USB, MA_ADBW, MA_COPY, MA_REFRESH, MA_ADB, MA_QUIT };
 
 struct mitem {
 	char label[96];
@@ -1086,7 +1258,7 @@ struct mitem {
 	int enabled;
 };
 
-static struct mitem mitems[8];
+static struct mitem mitems[10];
 static int mitem_n, menu_w, menu_h, menu_sel = -1;
 static long long menu_opened_at;
 #define MI_H 22
@@ -1114,6 +1286,17 @@ static void menu_build(void)
 	menu_add(t, MA_WIFI, have && idle);
 	snprintf(t, sizeof t, "%s  [%s]", ch_label[CH_USB], onoff(ch_on[CH_USB]));
 	menu_add(t, MA_USB, have && idle);
+	if (adbw_port > 0) {
+		char addr[80];
+		adbw_addr(addr, sizeof addr);
+		snprintf(t, sizeof t, "Wireless debugging  [%s]", addr);
+	} else {
+		snprintf(t, sizeof t, "Wireless debugging  [%s]",
+			 adbw_busy() ? "…" : onoff(adbw_port));
+	}
+	menu_add(t, MA_ADBW, have && idle && !adbw_busy());
+	if (adbw_port > 0 && *adbw_ip)
+		menu_add("Copy \"adb connect\" command", MA_COPY, 1);
 	menu_add("Refresh status", MA_REFRESH, have);
 	menu_add("Restart adb server", MA_ADB, 1);
 	menu_add("Quit", MA_QUIT, 1);
@@ -1196,6 +1379,14 @@ static void menu_activate(int idx)
 	switch (mitems[idx].action) {
 	case MA_WIFI:    toggle_ch(CH_WIFI); break;
 	case MA_USB:     toggle_ch(CH_USB); break;
+	case MA_ADBW:    toggle_adbw(); break;
+	case MA_COPY: {
+		char addr[80], line[96];
+		adbw_addr(addr, sizeof addr);
+		snprintf(line, sizeof line, "adb connect %s", addr);
+		clip_set(line);
+		break;
+	}
 	case MA_REFRESH: next_poll_at = 0; fast_polls = 0; pump(); break;
 	case MA_ADB:     adb_restart(); break;
 	case MA_QUIT:    running = 0; break;
@@ -1380,6 +1571,57 @@ static void try_dock(void)
 	redraw();
 }
 
+/* ------------------------------------------------------------ clipboard */
+
+static Window clip_win = None;
+static char clip_text[128];
+static Atom a_clipboard, a_utf8, a_targets;
+
+/* Own CLIPBOARD and PRIMARY with `text`; served from SelectionRequest. */
+static void clip_set(const char *text)
+{
+	if (!dpy)
+		return;
+	if (clip_win == None) {
+		clip_win = XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0);
+		a_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
+		a_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+		a_targets = XInternAtom(dpy, "TARGETS", False);
+	}
+	strlcpy_(clip_text, text, sizeof clip_text);
+	XSetSelectionOwner(dpy, a_clipboard, clip_win, CurrentTime);
+	XSetSelectionOwner(dpy, XA_PRIMARY, clip_win, CurrentTime);
+	XFlush(dpy);
+	logmsg("clipboard: %s", clip_text);
+}
+
+static void clip_serve(XSelectionRequestEvent *rq)
+{
+	XEvent re;
+
+	memset(&re, 0, sizeof re);
+	re.xselection.type = SelectionNotify;
+	re.xselection.requestor = rq->requestor;
+	re.xselection.selection = rq->selection;
+	re.xselection.target = rq->target;
+	re.xselection.time = rq->time;
+	re.xselection.property = rq->property != None ? rq->property : rq->target;
+
+	if (rq->target == a_targets) {
+		Atom t[3] = { a_targets, a_utf8, XA_STRING };
+		XChangeProperty(dpy, rq->requestor, re.xselection.property, XA_ATOM, 32,
+				PropModeReplace, (unsigned char *)t, 3);
+	} else if (rq->target == a_utf8 || rq->target == XA_STRING) {
+		XChangeProperty(dpy, rq->requestor, re.xselection.property, rq->target, 8,
+				PropModeReplace, (unsigned char *)clip_text,
+				(int)strlen(clip_text));
+	} else {
+		re.xselection.property = None;
+	}
+	XSendEvent(dpy, rq->requestor, False, 0, &re);
+	XFlush(dpy);
+}
+
 /* --------------------------------------------------------------- events */
 
 static long long redock_at;
@@ -1495,6 +1737,10 @@ static void handle_event(XEvent *ev)
 		logmsg("LeaveNotify win=0x%lx", (unsigned long)ev->xcrossing.window);
 		if (ev->xcrossing.window == win)
 			tip_hide();
+		break;
+	case SelectionRequest:
+		if (ev->xselectionrequest.owner == clip_win && clip_win != None)
+			clip_serve(&ev->xselectionrequest);
 		break;
 	case ClientMessage:
 		if (ev->xclient.message_type == a_manager &&
@@ -1612,12 +1858,13 @@ static int run_adb_shell(const char *remote, char *out, size_t n)
 
 static int cli_poll_state(int *wifi, int *usb)
 {
-	char cmd[768], out[2048];
+	char cmd[1024], out[2048];
 	status_cmd(cmd, sizeof cmd);
 	if (run_adb_shell(cmd, out, sizeof out) < 0)
 		return -1;
 	*wifi = kv_flag(out, "WIFI");
 	*usb = kv_flag(out, "USB");
+	adbw_update(out);
 	return (*wifi < 0 && *usb < 0) ? -1 : 0;
 }
 
@@ -1632,8 +1879,125 @@ static int cmd_status(void)
 		printf("unknown\n");
 		return 3;
 	}
-	printf("wifi=%s usb=%s\n", onoff(w), onoff(u));
+	printf("wifi=%s usb=%s", onoff(w), onoff(u));
+	if (adbw_port > 0) {
+		char addr[80];
+		adbw_addr(addr, sizeof addr);
+		printf(" adb=%s", *adbw_ip ? addr : "on");
+	} else if (adbw_port == 0) {
+		printf(" adb=off");
+	}
+	printf("\n");
 	return 0;
+}
+
+/* Put `text` on CLIPBOARD and PRIMARY via xclip, which keeps serving it after
+ * we exit. Returns 0 if both took it. */
+static int clip_xclip(const char *text)
+{
+	static const char *sel[] = { "clipboard", "primary" };
+	char cmd[128];
+	int i, rc = 0;
+
+	if (!getenv("DISPLAY"))
+		return -1;
+	for (i = 0; i < 2; i++) {
+		FILE *f;
+		snprintf(cmd, sizeof cmd, "xclip -selection %s -i >/dev/null 2>&1", sel[i]);
+		f = popen(cmd, "w");
+		if (!f)
+			return -1;
+		fputs(text, f);
+		if (pclose(f) != 0)
+			rc = -1;
+	}
+	return rc;
+}
+
+/* --adb-wifi: want 1 on, 0 off, -1 toggle. Prints the address to connect to. */
+static int cmd_adbw(int want)
+{
+	char port[8], *args[3], out[1024], addr[80];
+	int w, u, tries, pfd[2], st = 0;
+	pid_t pid;
+	ssize_t r;
+	size_t got = 0;
+
+	if (cli_find_device() < 0) {
+		fprintf(stderr, "no phone connected over USB\n");
+		return 2;
+	}
+	if (cli_poll_state(&w, &u) < 0 || adbw_port < 0) {
+		fprintf(stderr, "could not read adbd state\n");
+		return 3;
+	}
+	if (want < 0)
+		want = adbw_port > 0 ? 0 : 1;
+	if ((adbw_port > 0) == want) {
+		if (want) {
+			char line[96];
+			adbw_addr(addr, sizeof addr);
+			printf("adb already on Wi-Fi: %s\n", addr);
+			if (*adbw_ip) {
+				snprintf(line, sizeof line, "adb connect %s", addr);
+				printf("connect with:  %s%s\n", line,
+				       clip_xclip(line) == 0 ? "   (copied to clipboard)" : "");
+			}
+		} else {
+			printf("adb already USB-only\n");
+		}
+		return 0;
+	}
+
+	adbw_args(want, port, args);
+	if (pipe(pfd) < 0)
+		return 1;
+	pid = fork();
+	if (pid < 0)
+		return 1;
+	if (pid == 0) {
+		dup2(pfd[1], STDOUT_FILENO);
+		dup2(pfd[1], STDERR_FILENO);
+		close(pfd[0]);
+		close(pfd[1]);
+		execlp(cfg.adb, cfg.adb, "-s", dev_serial, args[0], args[1], (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	while (got + 1 < sizeof out && (r = read(pfd[0], out + got, sizeof out - 1 - got)) > 0)
+		got += (size_t)r;
+	out[got] = '\0';
+	close(pfd[0]);
+	waitpid(pid, &st, 0);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || strstr(out, "error")) {
+		fprintf(stderr, "adb %s: %s", args[0], *out ? out : "failed\n");
+		return 1;
+	}
+
+	/* adbd restarts: wait for the phone to come back and report the port. */
+	for (tries = 0; tries < 15; tries++) {
+		msleep(1000);
+		if (cli_find_device() < 0 || cli_poll_state(&w, &u) < 0)
+			continue;
+		if ((adbw_port > 0) == want) {
+			if (!want) {
+				printf("adb USB-only\n");
+			} else if (*adbw_ip) {
+				char line[96];
+				adbw_addr(addr, sizeof addr);
+				snprintf(line, sizeof line, "adb connect %s", addr);
+				printf("adb on Wi-Fi: %s\n", addr);
+				printf("connect with:  %s%s\n", line,
+				       clip_xclip(line) == 0 ? "   (copied to clipboard)" : "");
+			} else {
+				printf("adb listening on port %d, but the phone has no Wi-Fi "
+				       "address\n", adbw_port);
+			}
+			return 0;
+		}
+	}
+	fprintf(stderr, "adbd did not come back in the expected mode\n");
+	return 1;
 }
 
 static int cmd_set(int ch, int want)   /* want -1 = toggle */
@@ -1808,6 +2172,7 @@ static void usage(void)
 "  --on   [wifi|usb]  switch a channel on and exit\n"
 "  --off  [wifi|usb]  switch a channel off and exit\n"
 "  --toggle [wifi|usb]  flip a channel and exit (good for an i3 keybinding)\n"
+"  --adb-wifi [on|off|toggle]  adb over Wi-Fi (adb tcpip); prints ip:port\n"
 "  --demo             cycle the icon through every state (no phone needed)\n"
 "  --render F [PX]    write a PNG sheet of every icon state (default 22px)\n"
 "  --config PATH      use an alternative config file\n"
@@ -1819,7 +2184,7 @@ static void usage(void)
 "from the config file (default: usb).\n"
 "\n"
 "Tray icon: left click toggles the primary channel, middle click refreshes,\n"
-"right click opens a menu with both channels.\n");
+"right click opens a menu with both channels and wireless debugging.\n");
 }
 
 
@@ -1829,6 +2194,7 @@ int main(int argc, char **argv)
 	char lockpath[512];
 	const char *rt;
 	int mode_probe = 0, mode_status = 0, mode_want = -2, mode_ch = -1, demo = 0;
+	int mode_adbw = -2;
 	const char *render_path = NULL;
 	int render_size = 22;
 	long long demo_at = 0;
@@ -1849,6 +2215,16 @@ int main(int argc, char **argv)
 			mode_status = 1;
 		else if (!strcmp(a, "--demo"))
 			demo = 1;
+		else if (!strcmp(a, "--adb-wifi")) {
+			mode_adbw = 1;
+			if (i + 1 < argc && argv[i + 1][0] != '-') {
+				const char *c = argv[++i];
+				if (!strcmp(c, "on")) mode_adbw = 1;
+				else if (!strcmp(c, "off")) mode_adbw = 0;
+				else if (!strcmp(c, "toggle")) mode_adbw = -1;
+				else die("unknown --adb-wifi argument: %s (use on, off or toggle)", c);
+			}
+		}
 		else if (!strcmp(a, "--render") && i + 1 < argc) {
 			render_path = argv[++i];
 			if (i + 1 < argc && argv[i + 1][0] != '-')
@@ -1885,6 +2261,8 @@ int main(int argc, char **argv)
 		return cmd_probe();
 	if (mode_status)
 		return cmd_status();
+	if (mode_adbw != -2)
+		return cmd_adbw(mode_adbw);
 	if (mode_want != -2)
 		return cmd_set(mode_ch, mode_want);
 

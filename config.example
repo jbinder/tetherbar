@@ -16,6 +16,10 @@ primary = usb
 #ssid = MyPhone
 #passphrase = supersecret
 
+# ---------------------------------------------------------------- adb over Wi-Fi
+# Port for "Wireless debugging" (adb tcpip) in the tray menu / --adb-wifi.
+#adb_tcp_port = 5555
+
 # ---------------------------------------------------------------- overrides
 # Full control over what runs on the phone, bypassing the companion app. These
 # execute under `adb shell`. Only useful on rooted phones — see README.

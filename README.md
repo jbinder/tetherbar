@@ -50,8 +50,8 @@ If you would rather not involve systemd, `make disable` and add this instead:
 | --- | --- |
 | Left click | Toggle the `primary` channel (default: USB tethering) |
 | Middle click | Re-read state from the phone now |
-| Right click | Menu: toggle either channel, refresh, restart adb server, quit |
-| Hover | Tooltip with device serial and both channel states |
+| Right click | Menu: toggle either channel or wireless debugging, refresh, restart adb server, quit |
+| Hover | Tooltip with device serial, both channel states, and the `ip:port` while wireless debugging is on |
 
 From the shell, or an i3 keybinding:
 
@@ -60,6 +60,8 @@ From the shell, or an i3 keybinding:
     hotspot-switcher --toggle wifi
     hotspot-switcher --on usb
     hotspot-switcher --probe             # try both channels, report what works
+    hotspot-switcher --adb-wifi          # adb over Wi-Fi; prints 192.168.1.23:5555
+    hotspot-switcher --adb-wifi off      # back to USB-only adb
     hotspot-switcher --render sheet.png  # preview icon colours
 
 For example:
@@ -91,6 +93,39 @@ plug/unplug arrive as events. Only USB devices are considered.
 **Tray** — native XEmbed. i3bar speaks XEmbed, not StatusNotifierItem, so
 docking directly means no dependency on `snixembed` being alive. The icon
 re-docks by itself if i3bar restarts.
+
+## Wireless debugging
+
+The menu's *Wireless debugging* entry (or `--adb-wifi`) runs `adb tcpip 5555`
+against the attached phone. adbd restarts listening on TCP as well as USB, and
+the phone's Wi-Fi address shows in the menu, the tooltip and a notification.
+The command to use is also put on the clipboard, for Ctrl+V or middle-click
+paste:
+
+    adb connect 192.168.1.23:5555
+
+While the mode is on, the menu has *Copy "adb connect" command* to copy it
+again. `--adb-wifi` copies it through `xclip` if that is installed. The tray
+icon owns the clipboard itself and needs no extra tool.
+
+No pairing code is involved. This is the classic `adb tcpip` mode, not
+Android 11's *Wireless debugging* setting, and the phone already trusts this
+laptop's key from USB. Things to know:
+
+- adbd restarts, so the phone drops off USB for a second or two and any
+  running adb session to it, including other tools sharing the adb server, is
+  cut.
+- The mode lasts until the phone reboots or you switch it off (`adb usb`).
+- The address is whatever the phone has on Wi-Fi. With the hotspot on, on a
+  phone without STA+AP concurrency, that is the hotspot's own address, which
+  is reachable only from devices on the hotspot.
+- The port is listening on every network the phone joins. Anyone on that
+  network whose adb key the phone has authorised can connect. Switch it off
+  when you are on networks you don't trust.
+- The tray still watches the phone over USB only. Wireless debugging is for
+  you (or another machine) to connect to.
+
+Change the port with `adb_tcp_port` in the config.
 
 ## Why the companion app
 
