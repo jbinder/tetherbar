@@ -1,8 +1,9 @@
 # tetherbar
 
-A system tray icon for X11 desktops (i3, polybar, xfce, …) that switches an Android phone's tethering on
-and off over USB `adb`, and shows at a glance whether the phone is attached and
-what is currently tethering — the Wi-Fi hotspot, USB tethering, or both.
+A system tray icon for X11 desktops (i3, polybar, xfce, …) that switches an
+Android phone's tethering on and off over USB `adb`, and shows at a glance
+whether the phone is attached and what is currently tethering — the Wi-Fi
+hotspot, USB tethering, or both. No root needed.
 
 It comes in two parts:
 
@@ -21,6 +22,21 @@ It comes in two parts:
 
 ## Install
 
+Requirements: Linux with an X11 session and an XEmbed system tray (i3bar,
+polybar, xfce4-panel, awesome, Plasma on X11, …), and an Android phone with USB
+debugging enabled. Wayland trays (swaybar, waybar) speak only
+StatusNotifierItem and are not supported.
+
+Build dependencies — a C compiler, `pkg-config`, libX11 and cairo — plus `adb`:
+
+    sudo pacman -S base-devel libx11 cairo android-tools            # Arch
+    sudo apt install build-essential pkg-config libx11-dev \
+                     libcairo2-dev adb                               # Debian/Ubuntu
+    sudo dnf install gcc make pkgconf libX11-devel cairo-devel \
+                     android-tools                                   # Fedora
+
+Then:
+
     make
     make install        # daemon → ~/.local/bin, systemd --user unit
     make companion      # build the app and install it on the attached phone
@@ -33,10 +49,12 @@ phone's *current* Android user, grants `WRITE_SETTINGS`, relaxes the hidden-API
 check so the app can reach TetheringManager, and runs a dry request so any
 refusal shows up in your terminal rather than as a red tray icon.
 
-Requirements: an X11 session with an XEmbed system tray (i3bar, polybar,
-xfce4-panel, awesome, Plasma on X11, …), `adb`, and libX11 + cairo to build.
-Wayland trays (swaybar, waybar) speak only StatusNotifierItem and are not
-supported. Nothing is distro-specific.
+No Android SDK? Download `tetherctl.apk` from the
+[latest release](https://github.com/jbinder/tetherbar/releases/latest) into `companion/` and run
+`./companion/install.sh` instead — it does the same steps with the prebuilt
+app. If you later switch to building it yourself, uninstall the release app
+first (`adb uninstall dev.devj.tetherctl`): Android refuses an update signed
+with a different key.
 
 The simplest autostart is to skip systemd and start it from your window
 manager, e.g. in the i3 config:
@@ -186,3 +204,7 @@ and writes its pattern as `Tethered[S]tate` so it can never match itself.
 [`config.example`](config.example) — every key is documented there, including
 raw `wifi_cmd_*` / `usb_cmd_*` overrides for rooted phones that want to bypass
 the companion.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
