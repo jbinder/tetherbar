@@ -10,7 +10,7 @@ It comes in two parts:
 - **`tetherbar`** — the tray daemon on the laptop. C against libX11 and
   cairo only, ~6 MB resident, one thread, no polling while the phone is
   unplugged.
-- **Tether Control** (`companion/`) — a 13 KB headless Android app. It exists
+- **Tether Control** (`companion/`) — a 17 KB headless Android app. It exists
   because an unprivileged adb shell cannot start tethering on stock Android; an
   app holding `WRITE_SETTINGS` can, and adb can grant that permission. No UI,
   no network access of its own — it only relays requests to the system's
@@ -160,6 +160,39 @@ laptop's key from USB. Things to know:
   you (or another machine) to connect to.
 
 Change the port with `adb_tcp_port` in the config.
+
+### Keeping Android's Wireless debugging on (optional)
+
+Android 11+'s own *Wireless debugging* setting needs no `adb tcpip` and no USB.
+Android switches it off, though, every time Wi-Fi disconnects or the access point
+changes, and at every boot. Tether Control can switch it back on:
+
+    make companion-adb-wifi        # = ./companion/install-adb-wifi.sh
+
+This installs the app into Android user 0, grants it `WRITE_SECURE_SETTINGS`
+over adb, puts it on the battery-optimisation allowlist, and turns the feature
+on. Whenever Android clears `adb_wifi_enabled`, or the phone boots, a
+JobScheduler job runs as soon as Wi-Fi is up again. It sets the value back to 1,
+checking a few times over about 12 seconds, because the system clears it around
+that same moment. No service keeps running and no notification is shown.
+Without the allowlist entry the jobs would never run: Android parks an app
+nobody opens in the NEVER standby bucket.
+
+- It only works on networks where you once ticked *Always allow on this
+  network* in the Wireless debugging prompt. Android stores that per access
+  point (BSSID), so a mesh or multi-AP network needs each AP approved once. On
+  other networks the write is refused, and the app gives up after three tries.
+- Each Wi-Fi network gets one restore window of a minute after it connects.
+  If Wireless debugging goes off later on the same network, the app leaves it
+  off: either you switched it off, or the phone roamed to another access point.
+  Toggle Wi-Fi to get it back after a roam.
+- User 0 is used because it is running from boot. On a shared phone, user 0
+  is the owner's: ask them first. `--user N` picks another user.
+- `install-adb-wifi.sh off` stops it, and `status` reports it. Only the adb
+  shell can send these commands: the receiver requires `android.permission.DUMP`.
+- The address and port are random each time. Find the phone with
+  `adb mdns services` (`_adb-tls-connect._tcp`). Your firewall must allow
+  mDNS on that interface.
 
 ## Why the companion app
 

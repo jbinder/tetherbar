@@ -36,6 +36,11 @@ install: $(BIN)
 companion: companion/tetherctl.apk
 	./companion/install.sh
 
+# Optional: keep Android's Wireless debugging on across Wi-Fi changes and
+# reboots. Installs into Android user 0; see README.
+companion-adb-wifi: companion/tetherctl.apk
+	./companion/install-adb-wifi.sh
+
 companion/tetherctl.apk: companion/AndroidManifest.xml \
 		$(wildcard companion/src/dev/devj/tetherctl/*.java)
 	./companion/build.sh
@@ -57,4 +62,4 @@ uninstall: disable
 clean:
 	rm -rf $(BIN) companion/build companion/tetherctl.apk
 
-.PHONY: all release install companion enable disable uninstall clean
+.PHONY: all release install companion companion-adb-wifi enable disable uninstall clean
