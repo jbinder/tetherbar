@@ -60,7 +60,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "1.4.0"
+#define VERSION "1.5.0"
 
 enum { CH_WIFI = 0, CH_USB, CH_N };
 static const char *ch_name[CH_N] = { "wifi", "usb" };
