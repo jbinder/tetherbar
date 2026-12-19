@@ -156,10 +156,40 @@ laptop's key from USB. Things to know:
 - The port is listening on every network the phone joins. Anyone on that
   network whose adb key the phone has authorised can connect. Switch it off
   when you are on networks you don't trust.
-- The tray still watches the phone over USB only. Wireless debugging is for
-  you (or another machine) to connect to.
+- The tray's tethering controls still work over USB only.
 
 Change the port with `adb_tcp_port` in the config.
+
+### Reconnecting by itself
+
+Once the phone listens on Wi-Fi, the tray keeps adb connected to it, so an
+unplugged phone stays reachable through a laptop suspend, a Wi-Fi change or
+the phone leaving and coming back. The adb server gives up on a Wi-Fi device
+after a few failed tries and never looks for it again; the tray does:
+
+- It knows a phone once it has seen it over USB, and remembers it with the
+  last Wi-Fi address that worked, in `~/.local/state/tetherbar/phones`.
+- The adb server's mDNS browser lists each phone as `adb-<serial>-…`, so
+  the tray finds its current address even after it changed: `_adb._tcp` for
+  `adb tcpip`, `_adb-tls-connect._tcp` for Android's Wireless debugging (see
+  below). Without mDNS it tries the last address three times, again after
+  every resume or network change.
+- After a resume or a change of the laptop's addresses it checks the existing
+  connection with `adb shell true`. A connection to a phone that went away
+  otherwise stays listed as `device` for many minutes while every command
+  hangs. Entries that fail the check, or stay `offline`, are disconnected.
+- It does nothing while the phone is on USB, so a plain `adb` does not
+  suddenly see two devices. Unplug, and it connects within seconds.
+- It checks every 5 s for two minutes after a change, then every 30 s, and
+  every minute while connected. Each check is one local request to the adb
+  server.
+
+What it cannot do: bring back `adb tcpip` mode after the phone reboots. That
+needs USB, or Wireless debugging kept on by the companion app (below), which
+survives reboots. mDNS names are not authenticated: a device on the same
+network could advertise your phone's serial and get connected (your adb key
+then signs its challenge, but never leaves the laptop). Turn it off with
+`adb_autoconnect = off`.
 
 ### Keeping Android's Wireless debugging on (optional)
 

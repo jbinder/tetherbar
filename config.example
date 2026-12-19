@@ -19,6 +19,9 @@ primary = usb
 # ---------------------------------------------------------------- adb over Wi-Fi
 # Port for "Wireless debugging" (adb tcpip) in the tray menu / --adb-wifi.
 #adb_tcp_port = 5555
+# Reconnect adb over Wi-Fi by itself (after suspend, a Wi-Fi change, the
+# phone coming back) to phones this tray has seen over USB. See README.
+#adb_autoconnect = on
 
 # ---------------------------------------------------------------- overrides
 # Full control over what runs on the phone, bypassing the companion app. These

@@ -29,6 +29,8 @@
  *    adbd restarts; track-devices sees it come back. The `adb connect` line
  *    goes on the clipboard: the tray owns CLIPBOARD and PRIMARY itself from a
  *    hidden window, the one-shot CLI hands it to xclip.
+ *  - Once a phone seen over USB listens on Wi-Fi, the tray reconnects adb to
+ *    it by itself; see "wireless auto-reconnect" below.
  */
 #define _GNU_SOURCE
 #include <X11/Xatom.h>
@@ -39,6 +41,8 @@
 #include <cairo/cairo.h>
 #include <math.h>
 #include <arpa/inet.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -200,6 +204,7 @@ struct cfg {
 	char cmd_off[CH_N][512];
 	char cmd_status[768];
 	int adb_tcp_port;             /* wireless debugging port */
+	int adb_autoconnect;          /* reconnect adb over Wi-Fi by itself */
 	int poll_ms, fast_poll_ms, timeout_ms;
 	char col_on[16], col_off[16], col_absent[16], col_busy[16], col_err[16], col_usb[16];
 	int notify;
@@ -210,6 +215,7 @@ static struct cfg cfg = {
 	.primary = CH_USB,
 	.companion = "dev.devj.tetherctl",
 	.adb_tcp_port = 5555,
+	.adb_autoconnect = 1,
 	.poll_ms = 4000,
 	.fast_poll_ms = 900,
 	.timeout_ms = 8000,
@@ -263,6 +269,7 @@ static void cfg_load(void)
 		else if (!strcmp(k, "usb_cmd_off")) strlcpy_(cfg.cmd_off[CH_USB], v, sizeof cfg.cmd_off[0]);
 		else if (!strcmp(k, "cmd_status")) strlcpy_(cfg.cmd_status, v, sizeof cfg.cmd_status);
 		else if (!strcmp(k, "adb_tcp_port")) cfg.adb_tcp_port = atoi(v);
+		else if (!strcmp(k, "adb_autoconnect")) cfg.adb_autoconnect = !strcmp(v, "on") || !strcmp(v, "1");
 		else if (!strcmp(k, "poll_ms")) cfg.poll_ms = atoi(v);
 		else if (!strcmp(k, "fast_poll_ms")) cfg.fast_poll_ms = atoi(v);
 		else if (!strcmp(k, "timeout_ms")) cfg.timeout_ms = atoi(v);
@@ -674,6 +681,12 @@ static void adbw_addr(char *dst, size_t n)
 }
 
 static void clip_set(const char *text);
+static int is_tcp_serial(const char *s, size_t n);
+static void ar_devices(const char *payload);
+static void phone_remember(const char *serial);
+static void phone_set_addr(const char *serial, const char *addr);
+static int ar_status(char *dst, size_t n);
+static void ar_trigger(int fresh);
 
 static void adbw_update(const char *out)
 {
@@ -683,6 +696,13 @@ static void adbw_update(const char *out)
 		return;
 	adbw_port = atoi(port) > 0 ? atoi(port) : 0;
 	kv_str(out, "ADB_IP", adbw_ip, sizeof adbw_ip);
+	if (*dev_serial) {
+		/* where the phone listens, for reconnecting once it is unplugged */
+		char addr[80] = "";
+		if (adbw_port > 0 && *adbw_ip)
+			adbw_addr(addr, sizeof addr);
+		phone_set_addr(dev_serial, addr);
+	}
 	if (adbw_expect < 0)
 		return;
 	if ((adbw_port > 0) == adbw_expect) {
@@ -860,6 +880,7 @@ static void on_device_list(const char *payload)
 	char found[128] = "";
 	const char *p = payload;
 
+	ar_devices(payload);
 	while (*p) {
 		const char *e = strchr(p, '\n');
 		size_t len = e ? (size_t)(e - p) : strlen(p);
@@ -869,7 +890,7 @@ static void on_device_list(const char *payload)
 			const char *st = tab + 1;
 			size_t stlen = len - slen - 1;
 			/* USB serials never contain ':' — that marks a TCP device. */
-			if (slen && slen < sizeof found && !memchr(p, ':', slen) &&
+			if (slen && slen < sizeof found && !is_tcp_serial(p, slen) &&
 			    stlen >= 6 && !strncmp(st, "device", 6)) {
 				memcpy(found, p, slen);
 				found[slen] = '\0';
@@ -902,12 +923,15 @@ static void on_device_list(const char *payload)
 	}
 	if (*dev_serial) {
 		logmsg("device attached: %s", dev_serial);
+		phone_remember(dev_serial);
 		next_poll_at = 0;
 		if (tray_mode)
 			pump();
 	} else {
 		logmsg("device detached");
 	}
+	if (tray_mode)
+		ar_trigger(1);              /* unplugged: time to reach it over Wi-Fi */
 	icon_refresh();
 }
 
@@ -979,6 +1003,644 @@ static void adb_maybe_reconnect(void)
 		adb_backoff_ms = adb_backoff_ms < 15000 ? adb_backoff_ms * 2 : 15000;
 		adb_retry_at = now_ms() + adb_backoff_ms;
 	}
+}
+
+/* ------------------------------------------------ wireless auto-reconnect */
+
+/*
+ * Keeps adb connected to the phone over Wi-Fi whenever it listens on TCP
+ * (classic `adb tcpip`, or Android's Wireless debugging), so a laptop
+ * suspend, a Wi-Fi change or a phone that left and came back needs no cable.
+ *
+ * The adb server gives up on a TCP device after a few failed reconnects and
+ * never looks for it again, and nothing else runs `adb connect`. So:
+ *  - Phones are known by their USB serial, recorded when tetherbar sees one
+ *    over USB, together with the last Wi-Fi address that worked (state file).
+ *  - The adb server's own mDNS browser (host:mdns:services) lists each phone
+ *    as "adb-<serial>-<random>", so its current address is found without
+ *    knowing its IP: _adb._tcp for `adb tcpip`, _adb-tls-connect._tcp for
+ *    Wireless debugging. Without an mDNS entry the last address is tried a
+ *    few times.
+ *  - After a resume or a change of the laptop's addresses, existing Wi-Fi
+ *    connections are probed with `adb shell true`: a TCP connection to a
+ *    phone that went away stays "device" for many minutes, and every command
+ *    to it hangs, and so is one whose phone mDNS now lists on another IP.
+ *    Entries that fail the probe or stay offline are disconnected.
+ *  - Nothing new is connected while the phone is on USB, so a plain `adb`
+ *    does not suddenly see two devices.
+ * At most one helper adb process runs at a time. Scans are a local socket
+ * request to the adb server; none run while no phone is known.
+ */
+
+#define PH_MAX 8
+#define TD_MAX 16
+#define AR_FAST_MS 5000             /* scan interval after a trigger */
+#define AR_FAST_FOR_MS 120000       /* ... for this long */
+#define AR_SLOW_MS 30000            /* phone known but not connected */
+#define AR_IDLE_MS 60000            /* all known phones connected */
+#define AR_FALLBACK_TRIES 3         /* last-address attempts per trigger */
+#define AR_PROBE_MS 6000
+#define AR_CONNECT_MS 15000
+#define AR_OFFLINE_MS 10000         /* "offline" longer than this is stale */
+
+struct phone {
+	char serial[64];
+	char addr[64];              /* last Wi-Fi address that worked, or "" */
+	int fallback_fails;
+	int probe;                  /* check its live connection on next scan */
+	unsigned turn;              /* rotates through the addresses to try */
+};
+
+struct tcpdev {
+	char serial[128];           /* "ip:port" or an mDNS instance name */
+	int online;
+	long long since;            /* when it entered this state */
+};
+
+static struct phone phones[PH_MAX];
+static int phone_n;
+static char phones_path[512];
+static struct tcpdev tcpdevs[TD_MAX];
+static int tcpdev_n;
+
+static long long ar_next_at = -1;   /* next scan, -1 none */
+static long long ar_fast_until;
+static long long ar_net_at;         /* debounced network change, 0 none */
+static long long ar_gap_ms = -1;    /* CLOCK_BOOTTIME - CLOCK_MONOTONIC */
+static int nl_fd = -1;
+
+enum { AUX_NONE = 0, AUX_PROBE, AUX_CONNECT };
+static struct {
+	int type;
+	pid_t pid;
+	long long deadline;
+	char addr[128];
+	int phone;                  /* AUX_CONNECT: index into phones */
+	int fallback;               /* AUX_CONNECT: to the last address */
+} aux;
+
+/* mDNS-connected transports are named "adb-SERIAL-xyz._adb-tls-connect._tcp". */
+static int is_tcp_serial(const char *s, size_t n)
+{
+	return memchr(s, ':', n) || memmem(s, n, "._tcp", 5);
+}
+
+/* Non-empty, only [A-Za-z0-9] and `extra`, never starting with '-'. Keeps
+ * anything read from the state file or the network out of adb's options. */
+static int token_ok(const char *s, const char *extra)
+{
+	const char *p;
+	if (!*s || *s == '-')
+		return 0;
+	for (p = s; *p; p++)
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || strchr(extra, *p)))
+			return 0;
+	return 1;
+}
+
+#define SERIAL_CHARS "._-"
+#define ADDR_CHARS ".:[]%"
+
+static void phones_path_init(void)
+{
+	const char *xdg = getenv("XDG_STATE_HOME");
+	const char *home = getenv("HOME");
+	if (xdg && *xdg)
+		snprintf(phones_path, sizeof phones_path, "%s/tetherbar/phones", xdg);
+	else
+		snprintf(phones_path, sizeof phones_path, "%s/.local/state/tetherbar/phones",
+			 home ? home : ".");
+}
+
+static void phones_load(void)
+{
+	FILE *f;
+	char line[256];
+
+	phones_path_init();
+	f = fopen(phones_path, "r");
+	if (!f)
+		return;
+	while (phone_n < PH_MAX && fgets(line, sizeof line, f)) {
+		char serial[64] = "", addr[64] = "";
+		if (sscanf(line, "%63s %63s", serial, addr) < 1 ||
+		    !token_ok(serial, SERIAL_CHARS))
+			continue;
+		if (!token_ok(addr, ADDR_CHARS))
+			addr[0] = '\0';
+		strlcpy_(phones[phone_n].serial, serial, sizeof phones[0].serial);
+		strlcpy_(phones[phone_n].addr, addr, sizeof phones[0].addr);
+		phone_n++;
+	}
+	fclose(f);
+	logmsg("%d known phone(s) for Wi-Fi reconnect", phone_n);
+}
+
+/* mkdir -p for the state file's directory. */
+static void mkdirs_for(const char *path)
+{
+	char d[512];
+	char *p;
+	strlcpy_(d, path, sizeof d);
+	for (p = d + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		mkdir(d, 0700);
+		*p = '/';
+	}
+}
+
+static void phones_save(void)
+{
+	char tmp[540];
+	FILE *f;
+	int i;
+
+	if (!*phones_path)
+		return;
+	mkdirs_for(phones_path);
+	snprintf(tmp, sizeof tmp, "%s.tmp", phones_path);
+	f = fopen(tmp, "w");
+	if (!f) {
+		logmsg("cannot write %s: %s", tmp, strerror(errno));
+		return;
+	}
+	for (i = 0; i < phone_n; i++)
+		fprintf(f, "%s %s\n", phones[i].serial, *phones[i].addr ? phones[i].addr : "-");
+	if (fclose(f) != 0 || rename(tmp, phones_path) != 0) {
+		logmsg("cannot write %s: %s", phones_path, strerror(errno));
+		unlink(tmp);
+	}
+}
+
+static int phone_find(const char *serial)
+{
+	int i;
+	for (i = 0; i < phone_n; i++)
+		if (!strcmp(phones[i].serial, serial))
+			return i;
+	return -1;
+}
+
+/* A phone seen over USB: remember it. */
+static void phone_remember(const char *serial)
+{
+	if (!tray_mode || !token_ok(serial, SERIAL_CHARS) || phone_find(serial) >= 0)
+		return;
+	if (phone_n == PH_MAX) {         /* forget the oldest */
+		memmove(phones, phones + 1, sizeof phones[0] * (PH_MAX - 1));
+		phone_n--;
+	}
+	memset(&phones[phone_n], 0, sizeof phones[0]);
+	strlcpy_(phones[phone_n].serial, serial, sizeof phones[0].serial);
+	phone_n++;
+	phones_save();
+	logmsg("remembering %s for Wi-Fi reconnect", serial);
+}
+
+/* Record (or with "" clear) the Wi-Fi address a phone answers on. */
+static void phone_set_addr(const char *serial, const char *addr)
+{
+	int i = phone_find(serial);
+	if (i < 0 || (*addr && !token_ok(addr, ADDR_CHARS)) || !strcmp(phones[i].addr, addr))
+		return;
+	strlcpy_(phones[i].addr, addr, sizeof phones[0].addr);
+	phones_save();
+}
+
+static void ar_schedule(long long at)
+{
+	if (ar_next_at < 0 || at < ar_next_at)
+		ar_next_at = at;
+}
+
+/*
+ * Look again now, and often for a while. `fresh` (start, unplug, resume,
+ * network change) also re-arms the last-address tries and probes live
+ * connections; a mere change in adb's device list does not.
+ */
+static void ar_trigger(int fresh)
+{
+	int i;
+	long long t = now_ms();
+	ar_fast_until = t + AR_FAST_FOR_MS;
+	for (i = 0; fresh && i < phone_n; i++) {
+		phones[i].fallback_fails = 0;
+		phones[i].probe = 1;
+	}
+	ar_schedule(t);
+}
+
+/* Called with every host:track-devices payload. */
+static void ar_devices(const char *payload)
+{
+	struct tcpdev old[TD_MAX];
+	int old_n = tcpdev_n, changed, i, j;
+	const char *p = payload;
+	long long t = now_ms();
+
+	memcpy(old, tcpdevs, sizeof old);
+	tcpdev_n = 0;
+	while (*p && tcpdev_n < TD_MAX) {
+		const char *e = strchr(p, '\n');
+		size_t len = e ? (size_t)(e - p) : strlen(p);
+		const char *tab = memchr(p, '\t', len);
+		if (tab) {
+			size_t slen = (size_t)(tab - p);
+			if (slen && slen < sizeof tcpdevs[0].serial && is_tcp_serial(p, slen)) {
+				struct tcpdev *d = &tcpdevs[tcpdev_n++];
+				memcpy(d->serial, p, slen);
+				d->serial[slen] = '\0';
+				d->online = len - slen - 1 >= 6 && !strncmp(tab + 1, "device", 6);
+			}
+		}
+		if (!e)
+			break;
+		p = e + 1;
+	}
+	changed = old_n != tcpdev_n;
+	for (i = 0; i < tcpdev_n; i++) {
+		struct tcpdev *d = &tcpdevs[i];
+		d->since = t;
+		for (j = 0; j < old_n; j++)
+			if (!strcmp(old[j].serial, d->serial) && old[j].online == d->online)
+				d->since = old[j].since;
+		changed |= d->since == t;
+	}
+	if (changed && tray_mode)
+		ar_trigger(0);
+}
+
+/* One request to the adb server, blocking for at most ~1.5 s. Fills `buf`
+ * with the reply's payload; returns 0 on OKAY. */
+static int adb_query(const char *req, char *buf, size_t n)
+{
+	struct sockaddr_in sa;
+	struct timeval tv = { 1, 500000 };
+	char hdr[5];
+	size_t got = 0, need = 0, len = strlen(req);
+	int fd, ok = -1;
+
+	buf[0] = '\0';
+	fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(5037);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (len > 0xffff)
+		goto out;
+	snprintf(hdr, sizeof hdr, "%04x", (unsigned)len);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0 ||
+	    write(fd, hdr, 4) != 4 || write(fd, req, len) != (ssize_t)len)
+		goto out;
+	/* "OKAY" + 4 hex digits + payload */
+	{
+		char head[8];
+		while (got < 8) {
+			ssize_t r = read(fd, head + got, 8 - got);
+			if (r <= 0)
+				break;
+			got += (size_t)r;
+		}
+		if (got < 4 || strncmp(head, "OKAY", 4))
+			goto out;
+		ok = 0;
+		if (got < 8)
+			goto out;
+		memcpy(hdr, head + 4, 4);
+		hdr[4] = '\0';
+		need = strtoul(hdr, NULL, 16);
+	}
+	got = 0;
+	while (got < need && got + 1 < n) {
+		ssize_t r = read(fd, buf + got, (need < n - 1 ? need : n - 1) - got);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+	}
+	buf[got] = '\0';
+out:
+	close(fd);
+	return ok;
+}
+
+static void ar_disconnect(const char *addr)
+{
+	char req[160], reply[256];
+	snprintf(req, sizeof req, "host:disconnect:%.127s", addr);
+	adb_query(req, reply, sizeof reply);
+	logmsg("disconnected stale %s (%s)", addr, reply);
+}
+
+/* Start `adb [-s addr] <cmd> [addr]` as the helper process. */
+static void aux_spawn(int type, const char *addr, int phone, int fallback)
+{
+	pid_t pid;
+
+	if (!token_ok(addr, ADDR_CHARS SERIAL_CHARS))
+		return;
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		int null = open("/dev/null", O_RDWR);
+		if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+		setpgid(0, 0);
+		if (type == AUX_PROBE) {
+			char *argv[] = { cfg.adb, (char *)"-s", (char *)addr,
+					 (char *)"shell", (char *)"true", NULL };
+			execvp(cfg.adb, argv);
+		} else {
+			char *argv[] = { cfg.adb, (char *)"connect", (char *)addr, NULL };
+			execvp(cfg.adb, argv);
+		}
+		_exit(127);
+	}
+	aux.type = type;
+	aux.pid = pid;
+	aux.phone = phone;
+	aux.fallback = fallback;
+	aux.deadline = now_ms() + (type == AUX_PROBE ? AR_PROBE_MS : AR_CONNECT_MS);
+	strlcpy_(aux.addr, addr, sizeof aux.addr);
+	logmsg("%s %s%s", type == AUX_PROBE ? "probing" : "adb connect", addr,
+	       fallback ? " (last known address)" : "");
+}
+
+static int tcpdev_online(const char *serial)
+{
+	int i;
+	for (i = 0; i < tcpdev_n; i++)
+		if (tcpdevs[i].online && !strcmp(tcpdevs[i].serial, serial))
+			return 1;
+	return 0;
+}
+
+/* Reap the helper; returns 1 while it is still running. */
+static int aux_check(void)
+{
+	int st = 0, ok;
+	pid_t r;
+
+	if (aux.type == AUX_NONE)
+		return 0;
+	r = waitpid(aux.pid, &st, WNOHANG);
+	if (r == 0 && now_ms() < aux.deadline)
+		return 1;
+	if (r == 0) {
+		kill(-aux.pid, SIGKILL);
+		waitpid(aux.pid, &st, 0);
+		st = -1;
+	}
+	ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	if (aux.type == AUX_PROBE) {
+		if (!ok) {
+			logmsg("%s does not answer", aux.addr);
+			ar_disconnect(aux.addr);
+		}
+	} else if (aux.phone < phone_n) {
+		/* track-devices usually reports the new device before adb exits. */
+		if (tcpdev_online(aux.addr)) {
+			logmsg("connected to %s over Wi-Fi", aux.addr);
+			if (strchr(aux.addr, ':'))
+				phone_set_addr(phones[aux.phone].serial, aux.addr);
+			phones[aux.phone].fallback_fails = 0;
+		} else {
+			phones[aux.phone].fallback_fails += aux.fallback;
+			aux.type = AUX_NONE;
+			ar_schedule(now_ms() + (now_ms() < ar_fast_until ? AR_FAST_MS : AR_SLOW_MS));
+			return 0;
+		}
+	}
+	aux.type = AUX_NONE;
+	ar_schedule(now_ms() + 300);
+	return 0;
+}
+
+/* Does this adb transport belong to phone p? `seen` = its mDNS addresses. */
+static int ar_belongs(const struct tcpdev *d, const struct phone *p,
+		      char seen[][64], int nseen)
+{
+	char tag[80];
+	int i;
+	if (*p->addr && !strcmp(d->serial, p->addr))
+		return 1;
+	for (i = 0; i < nseen; i++)
+		if (!strcmp(d->serial, seen[i]))
+			return 1;
+	snprintf(tag, sizeof tag, "adb-%.63s-", p->serial);
+	return !strncmp(d->serial, tag, strlen(tag));
+}
+
+/* Same host in two "host:port" addresses? */
+static int same_host(const char *a, const char *b)
+{
+	const char *ca = strrchr(a, ':'), *cb = strrchr(b, ':');
+	return ca && cb && ca - a == cb - b && !strncmp(a, b, (size_t)(ca - a));
+}
+
+/* Returns 1 if it started the helper process (one step per call). */
+static int ar_scan_phone(int pi, const char *mdns)
+{
+	struct phone *p = &phones[pi];
+	char seen[4][64], tag[80];
+	const char *cand[5], *pick, *l;
+	int nseen = 0, ncand = 0, live = -1, settling = 0, i;
+	size_t tl;
+	long long t = now_ms();
+
+	if (!strcmp(p->serial, dev_serial))
+		return 0;                       /* on USB right now */
+
+	/* "adb-SERIAL-xyz\t_adb._tcp\t192.168.1.23:5555\n" per line */
+	snprintf(tag, sizeof tag, "adb-%.63s-", p->serial);
+	tl = strlen(tag);
+	for (l = mdns; *l; ) {
+		const char *e = strchr(l, '\n');
+		size_t len = e ? (size_t)(e - l) : strlen(l);
+		char line[256], *svc, *addr;
+		if (len < sizeof line && !strncmp(l, tag, tl)) {
+			memcpy(line, l, len);
+			line[len] = '\0';
+			svc = strchr(line, '\t');
+			addr = svc ? strchr(svc + 1, '\t') : NULL;
+			if (addr) {
+				*svc++ = '\0';
+				*addr++ = '\0';
+				if (token_ok(addr, ADDR_CHARS) && strlen(addr) < 64 && nseen < 4 &&
+				    (!strncmp(svc, "_adb._tcp", 9) ||
+				     !strncmp(svc, "_adb-tls-connect._tcp", 21)))
+					strlcpy_(seen[nseen++], addr, 64);
+			}
+		}
+		if (!e)
+			break;
+		l = e + 1;
+	}
+
+	for (i = 0; i < tcpdev_n; i++) {
+		struct tcpdev *d = &tcpdevs[i];
+		int moved = nseen > 0 && strchr(d->serial, ':') != NULL, j;
+		if (!ar_belongs(d, p, seen, nseen))
+			continue;
+		for (j = 0; j < nseen; j++)
+			moved &= !same_host(d->serial, seen[j]);
+		if (!d->online && t - d->since < AR_OFFLINE_MS) {
+			/* "offline" is also what connecting looks like */
+			settling = 1;
+			ar_schedule(d->since + AR_OFFLINE_MS + 100);
+			continue;
+		}
+		if (!d->online) {
+			ar_disconnect(d->serial);
+			continue;
+		}
+		if (live < 0) {
+			live = i;
+			/* mDNS has it on another IP: gone, or a stale mDNS record? */
+			p->probe |= moved;
+		}
+	}
+
+	if (live >= 0) {
+		if (strchr(tcpdevs[live].serial, ':'))
+			phone_set_addr(p->serial, tcpdevs[live].serial);
+		p->fallback_fails = 0;
+		if (p->probe) {
+			p->probe = 0;
+			aux_spawn(AUX_PROBE, tcpdevs[live].serial, pi, 0);
+			return aux.type != AUX_NONE;
+		}
+		return 0;
+	}
+	p->probe = 0;
+	if (settling)
+		return 0;
+
+	/* adb's mDNS list keeps stale records whose port refuses connections,
+	 * so take turns: each address it lists, then the last one that worked. */
+	for (i = 0; i < nseen; i++)
+		cand[ncand++] = seen[i];
+	if (*p->addr && p->fallback_fails < AR_FALLBACK_TRIES) {
+		int listed = 0;
+		for (i = 0; i < nseen; i++)
+			listed |= !strcmp(seen[i], p->addr);
+		if (!listed)
+			cand[ncand++] = p->addr;
+	}
+	if (!ncand)
+		return 0;
+	pick = cand[p->turn++ % (unsigned)ncand];
+	aux_spawn(AUX_CONNECT, pick, pi, pick == p->addr);
+	return aux.type != AUX_NONE;
+}
+
+/* Laptop addresses changed (Wi-Fi join, DHCP, resume): a netlink socket. */
+static void nl_open(void)
+{
+	struct sockaddr_nl sa;
+	if (!cfg.adb_autoconnect)
+		return;
+	nl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (nl_fd < 0)
+		return;
+	memset(&sa, 0, sizeof sa);
+	sa.nl_family = AF_NETLINK;
+	sa.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+	if (bind(nl_fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+		close(nl_fd);
+		nl_fd = -1;
+	}
+}
+
+static void nl_pump(void)
+{
+	char buf[8192];
+	ssize_t n;
+
+	while ((n = recv(nl_fd, buf, sizeof buf, 0)) > 0) {
+		struct nlmsghdr *h;
+		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+			struct ifaddrmsg *ifa = NLMSG_DATA(h);
+			if ((h->nlmsg_type != RTM_NEWADDR && h->nlmsg_type != RTM_DELADDR) ||
+			    h->nlmsg_len < NLMSG_LENGTH(sizeof *ifa) ||
+			    ifa->ifa_scope == RT_SCOPE_HOST || ifa->ifa_scope == RT_SCOPE_LINK)
+				continue;
+			/* let DHCP, routes and the phone's mDNS settle */
+			ar_net_at = now_ms() + 3000;
+		}
+	}
+}
+
+/* Main-loop step. Returns how long the loop may sleep for our sake. */
+static long long ar_tick(void)
+{
+	struct timespec b, m;
+	long long t = now_ms(), gap, wait = 60000;
+	char mdns[4096];
+	int i, todo = 0;
+
+	if (!cfg.adb_autoconnect || !phone_n)
+		return wait;
+
+	clock_gettime(CLOCK_BOOTTIME, &b);
+	clock_gettime(CLOCK_MONOTONIC, &m);
+	gap = (long long)(b.tv_sec - m.tv_sec) * 1000 + (b.tv_nsec - m.tv_nsec) / 1000000;
+	if (ar_gap_ms >= 0 && gap - ar_gap_ms > 2000) {
+		logmsg("resumed after %lld s", (gap - ar_gap_ms) / 1000);
+		ar_trigger(1);
+	}
+	ar_gap_ms = gap;
+	if (ar_net_at && t >= ar_net_at) {
+		logmsg("network changed");
+		ar_net_at = 0;
+		ar_trigger(1);
+	}
+
+	if (aux_check())
+		return 250;                     /* reaped by polling: see aux_spawn */
+	if (adb_fd < 0 || !adb_hdr_done || ar_next_at < 0 || t < ar_next_at)
+		goto sleep;
+
+	ar_next_at = -1;
+	adb_query("host:mdns:services", mdns, sizeof mdns);
+	for (i = 0; i < phone_n; i++)
+		if (ar_scan_phone(i, mdns))
+			return 250;                 /* the rest after the helper */
+	for (i = 0; i < phone_n; i++) {
+		struct phone *p = &phones[i];
+		int j, live = 0;
+		if (!strcmp(p->serial, dev_serial))
+			continue;
+		for (j = 0; j < tcpdev_n; j++)
+			live |= tcpdevs[j].online && ar_belongs(&tcpdevs[j], p, NULL, 0);
+		todo |= !live;
+	}
+	ar_schedule(t + (!todo ? AR_IDLE_MS : t < ar_fast_until ? AR_FAST_MS : AR_SLOW_MS));
+sleep:
+	if (ar_next_at >= 0 && ar_next_at - t < wait)
+		wait = ar_next_at - t;
+	if (ar_net_at && ar_net_at - t < wait)
+		wait = ar_net_at - t;
+	return wait < 0 ? 0 : wait;
+}
+
+/* "adb over Wi-Fi: 192.168.1.23:5555" while a known phone is connected so. */
+static int ar_status(char *dst, size_t n)
+{
+	int i, j;
+	for (i = 0; i < phone_n; i++)
+		for (j = 0; j < tcpdev_n; j++)
+			if (tcpdevs[j].online && ar_belongs(&tcpdevs[j], &phones[i], NULL, 0)) {
+				snprintf(dst, n, "adb over Wi-Fi: %.80s", tcpdevs[j].serial);
+				return 1;
+			}
+	return 0;
 }
 
 /* ------------------------------------------------------------------- X11 */
@@ -1147,8 +1809,13 @@ static void status_text(char *dst, size_t n)
 {
 	if (!*dev_serial && adbw_busy())
 		snprintf(dst, n, "Wireless debugging: waiting for adbd to restart…");
-	else if (!*dev_serial)
-		snprintf(dst, n, "No phone connected over USB");
+	else if (!*dev_serial) {
+		char w[100];
+		if (ar_status(w, sizeof w))
+			snprintf(dst, n, "No phone on USB — %s", w);
+		else
+			snprintf(dst, n, "No phone connected over USB");
+	}
 	else if (busy_ch >= 0)
 		snprintf(dst, n, "%s: switching…", ch_label[busy_ch]);
 	else if (adbw_busy())
@@ -2299,6 +2966,10 @@ int main(int argc, char **argv)
 	a_net_wm_wtype = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
 	a_net_wm_wtype_dock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
 
+	phones_load();
+	nl_open();
+	ar_trigger(1);
+
 	/* MANAGER announcements arrive as ClientMessages on the root window. */
 	XSelectInput(dpy, root, StructureNotifyMask);
 
@@ -2341,6 +3012,8 @@ int main(int argc, char **argv)
 			if (err_expire())
 				icon_refresh();
 			pump();
+			d = ar_tick();
+			if (d < wait_ms) wait_ms = d;
 		}
 		if (*last_err) {
 			d = err_until - t;
@@ -2379,6 +3052,10 @@ int main(int argc, char **argv)
 			FD_SET(job.fd, &rfds);
 			if (job.fd > maxfd) maxfd = job.fd;
 		}
+		if (nl_fd >= 0) {
+			FD_SET(nl_fd, &rfds);
+			if (nl_fd > maxfd) maxfd = nl_fd;
+		}
 		tv.tv_sec = wait_ms / 1000;
 		tv.tv_usec = (wait_ms % 1000) * 1000;
 		XFlush(dpy);
@@ -2389,6 +3066,8 @@ int main(int argc, char **argv)
 			adb_pump_io();
 		if (job_running() && job.fd >= 0 && FD_ISSET(job.fd, &rfds))
 			job_pump_io();
+		if (nl_fd >= 0 && FD_ISSET(nl_fd, &rfds))
+			nl_pump();
 		job_check_timeout();
 	}
 
@@ -2398,6 +3077,10 @@ int main(int argc, char **argv)
 	if (job_running()) {
 		kill(-job.pid, SIGKILL);
 		waitpid(job.pid, NULL, 0);
+	}
+	if (aux.type != AUX_NONE) {
+		kill(-aux.pid, SIGKILL);
+		waitpid(aux.pid, NULL, 0);
 	}
 	adb_close();
 	XCloseDisplay(dpy);
