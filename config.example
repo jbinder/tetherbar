@@ -1,7 +1,7 @@
 # tetherbar configuration
 # Copy to ~/.config/tetherbar/config — every key is optional.
 
-# Which channel the tray icon's left click toggles: usb | wifi
+# Which channel --on/--off/--toggle switch without a channel argument: usb | wifi
 primary = usb
 
 # ---------------------------------------------------------------- companion app

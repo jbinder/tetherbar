@@ -82,10 +82,10 @@ started from the i3 config once the environment is handed over:
 
 | Action | Result |
 | --- | --- |
-| Left click | Toggle the `primary` channel (default: USB tethering) |
+| Left click | Status panel: phone, both channels, wireless debugging, adb over Wi-Fi, last error. Fetches fresh state and stays current; closes on another click or when the pointer leaves |
 | Middle click | Re-read state from the phone now |
 | Right click | Menu: toggle either channel or wireless debugging, refresh, restart adb server, quit |
-| Hover | Tooltip with device serial, both channel states, and the `ip:port` while wireless debugging is on |
+| Hover | One-line tooltip with the same in short |
 
 From the shell, or an i3 keybinding:
 
@@ -122,7 +122,8 @@ the service itself believes, e.g. `wlan0 - TetheredState`. Polled every 4 s
 while a phone is attached, faster for a few seconds after a toggle.
 
 **Presence** — one socket to the adb server's `host:track-devices` stream, so
-plug/unplug arrive as events. Only USB devices are considered.
+plug/unplug arrive as events. A phone on USB comes first; without one, the
+tray uses the Wi-Fi connection of a phone it knows (see below).
 
 **Tray** — native XEmbed. i3bar speaks XEmbed, not StatusNotifierItem, so
 docking directly means no dependency on `snixembed` being alive. The icon
@@ -156,7 +157,13 @@ laptop's key from USB. Things to know:
 - The port is listening on every network the phone joins. Anyone on that
   network whose adb key the phone has authorised can connect. Switch it off
   when you are on networks you don't trust.
-- The tray's tethering controls still work over USB only.
+- With the cable out, the tray talks to the phone over this connection: the
+  status panel shows real values, polled every 15 s to spare the phone's
+  radio, and the Wi-Fi hotspot can be switched. Turning the hotspot on
+  makes a phone without STA+AP concurrency leave its Wi-Fi network, so the
+  connection drops; that is mostly useful for switching it off while the
+  laptop is on the hotspot. USB tethering and switching Wireless debugging
+  need the cable and are greyed out in the menu.
 
 Change the port with `adb_tcp_port` in the config.
 

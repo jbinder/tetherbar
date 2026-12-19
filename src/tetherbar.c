@@ -1,5 +1,5 @@
 /*
- * tetherbar — tray control for an Android phone's tethering, over USB adb.
+ * tetherbar — tray control for an Android phone's tethering, over adb (USB, or Wi-Fi once unplugged).
  *
  * Two independent channels are exposed: the Wi-Fi hotspot (softap) and USB
  * tethering (rndis/ncm). Each has its own on/off command and its own indicator
@@ -196,7 +196,7 @@ static int looks_like_failure(const char *out)
 
 struct cfg {
 	char adb[256];
-	int primary;                  /* channel toggled by left click */
+	int primary;                  /* channel of --on/--off/--toggle by default */
 	char ssid[128];
 	char pass[128];
 	char companion[96];           /* package of the on-phone companion app */
@@ -390,7 +390,10 @@ struct job {
 };
 
 static struct job job = { .fd = -1 };
-static char dev_serial[128];
+static char dev_serial[128];   /* adb -s target: USB serial, or ip:port over Wi-Fi */
+static int dev_usb;             /* dev_serial is the USB device */
+static char dev_phone[64];      /* the phone's USB serial, either way */
+#define WIFI_POLL_MS 15000      /* status poll over Wi-Fi: spare the phone's radio */
 
 static int job_running(void) { return job.type != JOB_NONE; }
 
@@ -577,6 +580,7 @@ static long long adbw_until;
 #define ERR_SHOW_MS 12000
 
 static void redraw(void);
+static void tip_update(void);
 static void icon_refresh(void) { redraw(); }
 
 static void set_error(const char *msg)
@@ -600,7 +604,8 @@ static void schedule_poll(int fast)
 		fast_polls = 8;
 		next_poll_at = now_ms() + cfg.fast_poll_ms;
 	} else {
-		next_poll_at = now_ms() + (fast_polls > 0 ? cfg.fast_poll_ms : cfg.poll_ms);
+		int slow = dev_usb || cfg.poll_ms > WIFI_POLL_MS ? cfg.poll_ms : WIFI_POLL_MS;
+		next_poll_at = now_ms() + (fast_polls > 0 ? cfg.fast_poll_ms : slow);
 		if (fast_polls > 0)
 			fast_polls--;
 	}
@@ -655,7 +660,7 @@ static void request(int ch, int want)
 
 static void toggle_ch(int ch)
 {
-	if (!*dev_serial || busy_ch >= 0)
+	if (!*dev_serial || busy_ch >= 0 || (ch == CH_USB && !dev_usb))
 		return;
 	request(ch, ch_on[ch] == 1 ? 0 : 1);
 }
@@ -664,7 +669,7 @@ static int adbw_busy(void) { return adbw_expect >= 0 && now_ms() <= adbw_until; 
 
 static void toggle_adbw(void)
 {
-	if (!*dev_serial || busy_ch >= 0 || adbw_busy())
+	if (!*dev_serial || !dev_usb || busy_ch >= 0 || adbw_busy())
 		return;
 	last_err[0] = '\0';
 	pend_adbw = adbw_port > 0 ? 0 : 1;
@@ -685,8 +690,9 @@ static int is_tcp_serial(const char *s, size_t n);
 static void ar_devices(const char *payload);
 static void phone_remember(const char *serial);
 static void phone_set_addr(const char *serial, const char *addr);
-static int ar_status(char *dst, size_t n);
 static void ar_trigger(int fresh);
+static int ar_wifi_dev(char *dst, size_t n, char *phone, size_t pn);
+static void on_device_reselect(void);
 
 static void adbw_update(const char *out)
 {
@@ -696,12 +702,12 @@ static void adbw_update(const char *out)
 		return;
 	adbw_port = atoi(port) > 0 ? atoi(port) : 0;
 	kv_str(out, "ADB_IP", adbw_ip, sizeof adbw_ip);
-	if (*dev_serial) {
+	if (*dev_phone) {
 		/* where the phone listens, for reconnecting once it is unplugged */
 		char addr[80] = "";
 		if (adbw_port > 0 && *adbw_ip)
 			adbw_addr(addr, sizeof addr);
-		phone_set_addr(dev_serial, addr);
+		phone_set_addr(dev_phone, addr);
 	}
 	if (adbw_expect < 0)
 		return;
@@ -738,6 +744,7 @@ static void job_finish(int exit_status)
 	if (strstr(out, "device not found") || strstr(out, "no devices") ||
 	    strstr(out, "device offline")) {
 		dev_serial[0] = '\0';
+		dev_usb = 0;
 		busy_ch = -1;
 		expect_ch = -1;
 		ch_on[CH_WIFI] = ch_on[CH_USB] = -1;
@@ -867,6 +874,8 @@ static void job_check_timeout(void)
 	kill(-job.pid, SIGKILL);
 	waitpid(job.pid, &st, 0);
 	job_reset();
+	if (*dev_serial && !dev_usb)
+		ar_trigger(1);          /* a Wi-Fi link that hangs: check it */
 	set_error("adb timed out");
 	expect_ch = -1;
 	busy_ch = -1;
@@ -875,11 +884,16 @@ static void job_check_timeout(void)
 }
 
 /* Parse one host:track-devices payload: "serial\tstate\n" per line. */
+static char devlist_last[4096];        /* last host:track-devices payload */
+
 static void on_device_list(const char *payload)
 {
-	char found[128] = "";
+	char found[128] = "", phone[64] = "";
 	const char *p = payload;
+	int usb;
 
+	if (payload != devlist_last)
+		strlcpy_(devlist_last, payload, sizeof devlist_last);
 	ar_devices(payload);
 	while (*p) {
 		const char *e = strchr(p, '\n');
@@ -901,11 +915,18 @@ static void on_device_list(const char *payload)
 			break;
 		p = e + 1;
 	}
+	usb = *found != '\0';
+	if (usb)
+		strlcpy_(phone, found, sizeof phone);
+	else if (tray_mode)
+		ar_wifi_dev(found, sizeof found, phone, sizeof phone);  /* unplugged */
 
-	if (!strcmp(found, dev_serial))
+	if (!strcmp(found, dev_serial) && usb == dev_usb)
 		return;
 
 	strlcpy_(dev_serial, found, sizeof dev_serial);
+	strlcpy_(dev_phone, phone, sizeof dev_phone);
+	dev_usb = usb;
 	last_err[0] = '\0';
 	expect_ch = -1;
 	pend_ch = -1;
@@ -922,17 +943,25 @@ static void on_device_list(const char *payload)
 		job_reset();
 	}
 	if (*dev_serial) {
-		logmsg("device attached: %s", dev_serial);
-		phone_remember(dev_serial);
+		logmsg("device attached: %s%s", dev_serial, usb ? "" : " (Wi-Fi)");
+		if (usb)
+			phone_remember(dev_serial);
 		next_poll_at = 0;
 		if (tray_mode)
 			pump();
 	} else {
 		logmsg("device detached");
 	}
-	if (tray_mode)
+	if (tray_mode && !usb)
 		ar_trigger(1);              /* unplugged: time to reach it over Wi-Fi */
 	icon_refresh();
+}
+
+/* Pick the device again from the last list, e.g. once a Wi-Fi address is
+ * known to belong to a phone. */
+static void on_device_reselect(void)
+{
+	on_device_list(devlist_last);
 }
 
 static void adb_pump_io(void)
@@ -1062,6 +1091,7 @@ static int phone_n;
 static char phones_path[512];
 static struct tcpdev tcpdevs[TD_MAX];
 static int tcpdev_n;
+static int tcpdevs_known;           /* a device list arrived since (re)connect */
 
 static long long ar_next_at = -1;   /* next scan, -1 none */
 static long long ar_fast_until;
@@ -1243,6 +1273,7 @@ static void ar_devices(const char *payload)
 
 	memcpy(old, tcpdevs, sizeof old);
 	tcpdev_n = 0;
+	tcpdevs_known = adb_hdr_done;       /* "" from a lost adb connection is no list */
 	while (*p && tcpdev_n < TD_MAX) {
 		const char *e = strchr(p, '\n');
 		size_t len = e ? (size_t)(e - p) : strlen(p);
@@ -1410,6 +1441,8 @@ static int aux_check(void)
 			if (strchr(aux.addr, ':'))
 				phone_set_addr(phones[aux.phone].serial, aux.addr);
 			phones[aux.phone].fallback_fails = 0;
+			if (!*dev_serial)
+				on_device_reselect();
 		} else {
 			phones[aux.phone].fallback_fails += aux.fallback;
 			aux.type = AUX_NONE;
@@ -1454,7 +1487,7 @@ static int ar_scan_phone(int pi, const char *mdns)
 	size_t tl;
 	long long t = now_ms();
 
-	if (!strcmp(p->serial, dev_serial))
+	if (dev_usb && !strcmp(p->serial, dev_phone))
 		return 0;                       /* on USB right now */
 
 	/* "adb-SERIAL-xyz\t_adb._tcp\t192.168.1.23:5555\n" per line */
@@ -1510,6 +1543,8 @@ static int ar_scan_phone(int pi, const char *mdns)
 	if (live >= 0) {
 		if (strchr(tcpdevs[live].serial, ':'))
 			phone_set_addr(p->serial, tcpdevs[live].serial);
+		if (!*dev_serial)
+			on_device_reselect();
 		p->fallback_fails = 0;
 		if (p->probe) {
 			p->probe = 0;
@@ -1604,7 +1639,7 @@ static long long ar_tick(void)
 
 	if (aux_check())
 		return 250;                     /* reaped by polling: see aux_spawn */
-	if (adb_fd < 0 || !adb_hdr_done || ar_next_at < 0 || t < ar_next_at)
+	if (adb_fd < 0 || !tcpdevs_known || ar_next_at < 0 || t < ar_next_at)
 		goto sleep;
 
 	ar_next_at = -1;
@@ -1615,7 +1650,7 @@ static long long ar_tick(void)
 	for (i = 0; i < phone_n; i++) {
 		struct phone *p = &phones[i];
 		int j, live = 0;
-		if (!strcmp(p->serial, dev_serial))
+		if (dev_usb && !strcmp(p->serial, dev_phone))
 			continue;
 		for (j = 0; j < tcpdev_n; j++)
 			live |= tcpdevs[j].online && ar_belongs(&tcpdevs[j], p, NULL, 0);
@@ -1630,14 +1665,16 @@ sleep:
 	return wait < 0 ? 0 : wait;
 }
 
-/* "adb over Wi-Fi: 192.168.1.23:5555" while a known phone is connected so. */
-static int ar_status(char *dst, size_t n)
+/* A known phone's live Wi-Fi connection: its adb serial and the phone's
+ * USB serial. Returns 0 if there is none. */
+static int ar_wifi_dev(char *dst, size_t n, char *phone, size_t pn)
 {
 	int i, j;
 	for (i = 0; i < phone_n; i++)
 		for (j = 0; j < tcpdev_n; j++)
 			if (tcpdevs[j].online && ar_belongs(&tcpdevs[j], &phones[i], NULL, 0)) {
-				snprintf(dst, n, "adb over Wi-Fi: %.80s", tcpdevs[j].serial);
+				strlcpy_(dst, tcpdevs[j].serial, n);
+				strlcpy_(phone, phones[i].serial, pn);
 				return 1;
 			}
 	return 0;
@@ -1800,6 +1837,7 @@ static void redraw(void)
 	cairo_translate(cr, (icon_w - size) / 2.0, (icon_h - size) / 2.0);
 	draw_icon(cr, size);
 	cairo_destroy(cr);
+	tip_update();
 	XFlush(dpy);
 }
 
@@ -1809,13 +1847,8 @@ static void status_text(char *dst, size_t n)
 {
 	if (!*dev_serial && adbw_busy())
 		snprintf(dst, n, "Wireless debugging: waiting for adbd to restart…");
-	else if (!*dev_serial) {
-		char w[100];
-		if (ar_status(w, sizeof w))
-			snprintf(dst, n, "No phone on USB — %s", w);
-		else
-			snprintf(dst, n, "No phone connected over USB");
-	}
+	else if (!*dev_serial)
+		snprintf(dst, n, "No phone connected");
 	else if (busy_ch >= 0)
 		snprintf(dst, n, "%s: switching…", ch_label[busy_ch]);
 	else if (adbw_busy())
@@ -1825,22 +1858,100 @@ static void status_text(char *dst, size_t n)
 	else if (adbw_port > 0) {
 		char addr[80];
 		adbw_addr(addr, sizeof addr);
-		snprintf(dst, n, "%s — Wi-Fi hotspot: %s, USB tethering: %s, adb: %s",
-			 dev_serial, onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]), addr);
+		snprintf(dst, n, "%s%s — Wi-Fi hotspot: %s, USB tethering: %s, adb: %s",
+			 dev_phone, dev_usb ? "" : " (Wi-Fi)",
+			 onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]), addr);
 	} else
-		snprintf(dst, n, "%s — Wi-Fi hotspot: %s, USB tethering: %s",
-			 dev_serial, onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]));
+		snprintf(dst, n, "%s%s — Wi-Fi hotspot: %s, USB tethering: %s",
+			 dev_phone, dev_usb ? "" : " (Wi-Fi)",
+			 onoff(ch_on[CH_WIFI]), onoff(ch_on[CH_USB]));
 }
 
 /* ------------------------------------------------------------- tooltip */
 
-static char tip_text[320];
-static int tip_w, tip_h;
+/*
+ * Hovering shows status_text() in one line. A left click pins a panel with
+ * the details instead; it follows state changes while open and closes on
+ * another click, or once the pointer has left both the icon and the panel.
+ */
+#define TIP_LINES 9
+#define TIP_LINE_H 16
+#define TIP_LEAVE_MS 600
+
+static char tip_lines[TIP_LINES][320];
+static int tip_n, tip_w, tip_h, tip_pinned;
+static long long tip_close_at;          /* pinned panel: pointer left, 0 none */
+
+static void tip_add(const char *fmt, ...)
+{
+	va_list ap;
+	if (tip_n >= TIP_LINES)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(tip_lines[tip_n++], sizeof tip_lines[0], fmt, ap);
+	va_end(ap);
+}
+
+static void detail_lines(void)
+{
+	char wdev[128] = "", wphone[64];
+	int wifi_adb = dev_usb ? ar_wifi_dev(wdev, sizeof wdev, wphone, sizeof wphone)
+			       : *dev_serial != '\0';
+
+	if (!dev_usb && *dev_serial)
+		strlcpy_(wdev, dev_serial, sizeof wdev);
+	if (!*dev_serial) {
+		tip_add("No phone connected");
+	} else {
+		tip_add("Phone %s, %s", dev_phone, dev_usb ? "on USB" : "over Wi-Fi");
+		tip_add("%s:  %s", ch_label[CH_WIFI],
+			busy_ch == CH_WIFI ? "switching…" : onoff(ch_on[CH_WIFI]));
+		tip_add("%s:  %s", ch_label[CH_USB],
+			busy_ch == CH_USB ? "switching…" : onoff(ch_on[CH_USB]));
+		if (adbw_busy())
+			tip_add("Wireless debugging:  switching…");
+		else if (adbw_port > 0) {
+			char addr[80];
+			adbw_addr(addr, sizeof addr);
+			tip_add("Wireless debugging:  on, %s", addr);
+		} else
+			tip_add("Wireless debugging:  %s", onoff(adbw_port));
+	}
+
+	if (wifi_adb)
+		tip_add("adb over Wi-Fi:  %s%s", wdev,
+			cfg.adb_autoconnect ? "" : " (auto-reconnect off)");
+	else if (!cfg.adb_autoconnect)
+		tip_add("adb over Wi-Fi:  not connected (auto-reconnect off)");
+	else if (dev_usb)
+		tip_add("adb over Wi-Fi:  not connected (waits while on USB)");
+	else
+		tip_add("adb over Wi-Fi:  not connected, looking for it");
+
+	if (*last_err)
+		tip_add("Error:  %s", last_err);
+	if (*dev_serial && !dev_usb)
+		tip_add("Right click: switch  ·  USB tethering and Wireless debugging need the cable");
+	else
+		tip_add("Right click: switch  ·  Middle click: refresh");
+}
+
+static void tip_build(void)
+{
+	tip_n = 0;
+	if (tip_pinned)
+		detail_lines();
+	else {
+		status_text(tip_lines[0], sizeof tip_lines[0]);
+		tip_n = 1;
+	}
+}
 
 static void tip_draw(void)
 {
 	cairo_surface_t *s;
 	cairo_t *cr;
+	int i;
 
 	if (tip_win == None)
 		return;
@@ -1855,15 +1966,21 @@ static void tip_draw(void)
 	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
 			       CAIRO_FONT_WEIGHT_NORMAL);
 	cairo_set_font_size(cr, 11);
-	cairo_set_source_rgb(cr, 0.90, 0.90, 0.90);
-	cairo_move_to(cr, 8, 15);
-	cairo_show_text(cr, tip_text);
+	for (i = 0; i < tip_n; i++) {
+		int hint = tip_pinned && i == tip_n - 1;
+		if (hint)
+			cairo_set_source_rgb(cr, 0.55, 0.58, 0.62);
+		else
+			cairo_set_source_rgb(cr, 0.90, 0.90, 0.90);
+		cairo_move_to(cr, 8, 15 + i * TIP_LINE_H + (hint ? 4 : 0));
+		cairo_show_text(cr, tip_lines[i]);
+	}
 	cairo_destroy(cr);
 	cairo_surface_destroy(s);
 	XFlush(dpy);
 }
 
-static void tip_hide(void)
+static void tip_destroy(void)
 {
 	if (tip_win != None) {
 		XDestroyWindow(dpy, tip_win);
@@ -1871,26 +1988,36 @@ static void tip_hide(void)
 	}
 }
 
-static void tip_show(void)
+static void tip_hide(void)
+{
+	tip_destroy();
+	tip_pinned = 0;
+	tip_close_at = 0;
+}
+
+/* (Re)create the window for the current lines. */
+static void tip_map(void)
 {
 	cairo_surface_t *s;
 	cairo_t *cr;
-	cairo_text_extents_t ext;
 	XSetWindowAttributes at;
 	Window child;
-	int rx, ry;
+	int rx, ry, i;
 
-	tip_hide();
-	status_text(tip_text, sizeof tip_text);
-
+	tip_destroy();
 	s = cairo_xlib_surface_create(dpy, root, DefaultVisual(dpy, screen), 1, 1);
 	cr = cairo_create(s);
 	cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
 			       CAIRO_FONT_WEIGHT_NORMAL);
 	cairo_set_font_size(cr, 11);
-	cairo_text_extents(cr, tip_text, &ext);
-	tip_w = (int)ext.width + 16;
-	tip_h = 22;
+	tip_w = 0;
+	for (i = 0; i < tip_n; i++) {
+		cairo_text_extents_t ext;
+		cairo_text_extents(cr, tip_lines[i], &ext);
+		if ((int)ext.width + 16 > tip_w)
+			tip_w = (int)ext.width + 16;
+	}
+	tip_h = 22 + (tip_n - 1) * TIP_LINE_H + (tip_pinned ? 4 : 0);
 	cairo_destroy(cr);
 	cairo_surface_destroy(s);
 
@@ -1910,9 +2037,44 @@ static void tip_show(void)
 	tip_win = XCreateWindow(dpy, root, rx, ry, tip_w, tip_h, 0, CopyFromParent,
 				InputOutput, CopyFromParent,
 				CWOverrideRedirect | CWSaveUnder | CWBackPixel, &at);
-	XSelectInput(dpy, tip_win, ExposureMask);
+	XSelectInput(dpy, tip_win, ExposureMask | ButtonPressMask |
+		     EnterWindowMask | LeaveWindowMask);
 	XMapRaised(dpy, tip_win);
 	tip_draw();
+}
+
+static void tip_show(void)
+{
+	tip_build();
+	tip_map();
+}
+
+/* State changed: keep an open tooltip or panel current. */
+static void tip_update(void)
+{
+	char old[TIP_LINES][320];
+	int old_n = tip_n;
+
+	if (tip_win == None)
+		return;
+	memcpy(old, tip_lines, sizeof old);
+	tip_build();
+	if (tip_n != old_n || memcmp(old, tip_lines, sizeof old))
+		tip_map();
+}
+
+static void tip_toggle_pinned(void)
+{
+	if (tip_pinned) {
+		tip_hide();
+		return;
+	}
+	tip_pinned = 1;
+	tip_close_at = 0;
+	tip_show();
+	next_poll_at = 0;               /* fresh state while it is open */
+	fast_polls = 0;
+	pump();
 }
 
 /* ---------------------------------------------------------------- menu */
@@ -1951,8 +2113,9 @@ static void menu_build(void)
 	menu_add(t, MA_NONE, 0);
 	snprintf(t, sizeof t, "%s  [%s]", ch_label[CH_WIFI], onoff(ch_on[CH_WIFI]));
 	menu_add(t, MA_WIFI, have && idle);
-	snprintf(t, sizeof t, "%s  [%s]", ch_label[CH_USB], onoff(ch_on[CH_USB]));
-	menu_add(t, MA_USB, have && idle);
+	snprintf(t, sizeof t, "%s  [%s]%s", ch_label[CH_USB], onoff(ch_on[CH_USB]),
+		 have && !dev_usb ? "  needs USB" : "");
+	menu_add(t, MA_USB, have && idle && dev_usb);
 	if (adbw_port > 0) {
 		char addr[80];
 		adbw_addr(addr, sizeof addr);
@@ -1961,7 +2124,9 @@ static void menu_build(void)
 		snprintf(t, sizeof t, "Wireless debugging  [%s]",
 			 adbw_busy() ? "…" : onoff(adbw_port));
 	}
-	menu_add(t, MA_ADBW, have && idle && !adbw_busy());
+	if (have && !dev_usb)
+		strncat(t, "  needs USB", sizeof t - strlen(t) - 1);
+	menu_add(t, MA_ADBW, have && idle && dev_usb && !adbw_busy());
 	if (adbw_port > 0 && *adbw_ip)
 		menu_add("Copy \"adb connect\" command", MA_COPY, 1);
 	menu_add("Refresh status", MA_REFRESH, have);
@@ -2354,7 +2519,7 @@ static void handle_event(XEvent *ev)
 	case Expose:
 		if (ev->xexpose.window == win)
 			redraw();
-		else if (ev->xexpose.window == tip_win)
+		else if (ev->xexpose.window == tip_win && !ev->xexpose.count)
 			tip_draw();
 		break;
 	case ConfigureNotify:
@@ -2383,26 +2548,35 @@ static void handle_event(XEvent *ev)
 	case ButtonPress:
 		logmsg("ButtonPress %u win=0x%lx", ev->xbutton.button,
 		       (unsigned long)ev->xbutton.window);
+		if (ev->xbutton.window == tip_win && tip_win != None) {
+			tip_hide();         /* click on the panel closes it */
+			break;
+		}
 		if (ev->xbutton.window != win)
 			break;
-		tip_hide();
 		if (ev->xbutton.button == Button1)
-			toggle_ch(cfg.primary);
+			tip_toggle_pinned();
 		else if (ev->xbutton.button == Button2) {
 			next_poll_at = 0;
 			pump();
-		} else if (ev->xbutton.button == Button3)
+		} else if (ev->xbutton.button == Button3) {
+			tip_hide();
 			menu_open();
+		}
 		break;
 	case EnterNotify:
 		logmsg("EnterNotify win=0x%lx (ours=0x%lx)",
 		       (unsigned long)ev->xcrossing.window, (unsigned long)win);
-		if (ev->xcrossing.window == win)
+		if (tip_pinned && (ev->xcrossing.window == win || ev->xcrossing.window == tip_win))
+			tip_close_at = 0;
+		else if (ev->xcrossing.window == win)
 			tip_show();
 		break;
 	case LeaveNotify:
 		logmsg("LeaveNotify win=0x%lx", (unsigned long)ev->xcrossing.window);
-		if (ev->xcrossing.window == win)
+		if (tip_pinned && (ev->xcrossing.window == win || ev->xcrossing.window == tip_win))
+			tip_close_at = now_ms() + TIP_LEAVE_MS;
+		else if (ev->xcrossing.window == win)
 			tip_hide();
 		break;
 	case SelectionRequest:
@@ -2433,51 +2607,12 @@ static void msleep(int ms)
 /* One-shot adb host service (e.g. "host:devices"), blocking. */
 static int adb_host_query(const char *service, char *out, size_t n)
 {
-	struct sockaddr_in sa;
-	char hdr[5];
-	int fd, attempt;
-	size_t need, got = 0;
-	ssize_t r;
-
-	out[0] = '\0';
-	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons(5037);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-	for (attempt = 0; attempt < 2; attempt++) {
-		fd = socket(AF_INET, SOCK_STREAM, 0);
-		if (fd < 0)
-			return -1;
-		if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0)
-			break;
-		close(fd);
-		if (attempt)
-			return -1;
-		adb_server_started_at = 0;
-		adb_start_server();
-		msleep(1500);
-	}
-	snprintf(hdr, sizeof hdr, "%04zx", strlen(service));
-	if (write(fd, hdr, 4) != 4 ||
-	    write(fd, service, strlen(service)) != (ssize_t)strlen(service) ||
-	    read(fd, hdr, 4) != 4 || strncmp(hdr, "OKAY", 4) || read(fd, hdr, 4) != 4) {
-		close(fd);
-		return -1;
-	}
-	hdr[4] = '\0';
-	need = (size_t)strtoul(hdr, NULL, 16);
-	if (need > n - 1)
-		need = n - 1;
-	while (got < need) {
-		r = read(fd, out + got, need - got);
-		if (r <= 0)
-			break;
-		got += (size_t)r;
-	}
-	out[got] = '\0';
-	close(fd);
-	return 0;
+	if (adb_query(service, out, n) == 0)
+		return 0;
+	adb_server_started_at = 0;      /* not running yet: start it, try again */
+	adb_start_server();
+	msleep(1500);
+	return adb_query(service, out, n);
 }
 
 static int cli_find_device(void)
@@ -2802,6 +2937,8 @@ static int cmd_render(const char *path, int size)
 	for (i = 0; i < DEMO_N; i++) {
 		const struct demo_frame *f = &demo_frames[i];
 		strlcpy_(dev_serial, f->serial, sizeof dev_serial);
+		strlcpy_(dev_phone, f->serial, sizeof dev_phone);
+		dev_usb = 1;
 		ch_on[CH_WIFI] = f->wifi;
 		ch_on[CH_USB] = f->usb;
 		busy_ch = f->busy;
@@ -2829,7 +2966,7 @@ static void on_signal(int sig) { (void)sig; running = 0; }
 static void usage(void)
 {
 	printf(
-"tetherbar " VERSION " — tray control for a USB-attached Android phone\n"
+"tetherbar " VERSION " — tray control for an Android phone over adb (USB or Wi-Fi)\n"
 "\n"
 "Usage: tetherbar [options]\n"
 "\n"
@@ -2850,7 +2987,7 @@ static void usage(void)
 "Without a channel argument, --on/--off/--toggle act on the `primary` channel\n"
 "from the config file (default: usb).\n"
 "\n"
-"Tray icon: left click toggles the primary channel, middle click refreshes,\n"
+"Tray icon: left click shows a status panel, middle click refreshes,\n"
 "right click opens a menu with both channels and wireless debugging.\n");
 }
 
@@ -2997,6 +3134,8 @@ int main(int argc, char **argv)
 			if (t >= demo_at) {
 				const struct demo_frame *f = &demo_frames[demo_i % DEMO_N];
 				strlcpy_(dev_serial, f->serial, sizeof dev_serial);
+				strlcpy_(dev_phone, f->serial, sizeof dev_phone);
+				dev_usb = 1;
 				ch_on[CH_WIFI] = f->wifi;
 				ch_on[CH_USB] = f->usb;
 				busy_ch = f->busy;
@@ -3018,6 +3157,12 @@ int main(int argc, char **argv)
 		if (*last_err) {
 			d = err_until - t;
 			if (d < wait_ms) wait_ms = d;
+		}
+		if (tip_close_at) {
+			if (t >= tip_close_at)
+				tip_hide();
+			else if (tip_close_at - t < wait_ms)
+				wait_ms = tip_close_at - t;
 		}
 
 		if (win == None && redock_at) {
